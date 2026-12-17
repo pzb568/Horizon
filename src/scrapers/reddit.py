@@ -8,7 +8,7 @@ import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, List, Optional, cast
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import httpx
@@ -136,14 +136,17 @@ class RedditScraper(BaseScraper):
         self, cfg: RedditSubredditConfig, since: datetime
     ) -> List[ContentItem]:
         rss_url = f"{REDDIT_BASE}/r/{cfg.subreddit}/{cfg.sort}/.rss"
+        params: dict[str, Any] = {}
+        if cfg.sort in ("top", "controversial"):
+            params["t"] = cfg.time_filter
 
-        response = await self.client.get(
+        response = await self._get_with_retry(
             rss_url,
-            headers={
+            params,
+            {
                 **REDDIT_HEADERS,
                 "Accept": "application/atom+xml,application/xml,text/xml,*/*",
             },
-            follow_redirects=True,
         )
         response.raise_for_status()
 
@@ -525,7 +528,12 @@ class RedditScraper(BaseScraper):
         discussion_url = f"https://www.reddit.com{post.get('permalink', '')}"
 
         # For link posts, use the external URL; for self posts, use the discussion URL
-        url = discussion_url if is_self else post.get("url", discussion_url)
+        # Crossposts link to the original post with a relative path.
+        url = (
+            discussion_url
+            if is_self
+            else urljoin(discussion_url, post.get("url") or discussion_url)
+        )
 
         author = post.get("author", "unknown")
         created = datetime.fromtimestamp(post.get("created_utc", 0), tz=timezone.utc)
@@ -576,17 +584,24 @@ class RedditScraper(BaseScraper):
             parts.append(f"[{comment.get('author', 'anon')} ({comment.get('score', 0)} pts)]: {body}")
         return "\n\n".join(parts)
 
-    async def _reddit_get(self, url: str, params: dict) -> Optional[Any]:
+    async def _get_with_retry(
+        self, url: str, params: dict, headers: dict
+    ) -> httpx.Response:
+        """GET a Reddit URL, retrying once after Retry-After on HTTP 429."""
         response = await self.client.get(
-            url, params=params, headers=REDDIT_HEADERS, follow_redirects=True,
+            url, params=params, headers=headers, follow_redirects=True,
         )
         if response.status_code == 429:
             retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
             logger.warning("Reddit rate limited, retrying after %ds", retry_after)
             await asyncio.sleep(retry_after)
             response = await self.client.get(
-                url, params=params, headers=REDDIT_HEADERS, follow_redirects=True,
+                url, params=params, headers=headers, follow_redirects=True,
             )
+        return response
+
+    async def _reddit_get(self, url: str, params: dict) -> Optional[Any]:
+        response = await self._get_with_retry(url, params, REDDIT_HEADERS)
         if response.status_code == 403 and "/comments/" in url:
             logger.info("Reddit blocked comments request for %s; continuing without comments", url)
             return None

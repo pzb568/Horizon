@@ -22,7 +22,7 @@ from google.genai import types
 
 import logging
 
-from ..models import AIConfig, AIProvider, AI_PROVIDER_DEFAULTS
+from ..models import AIConfig, AIModelList, AIProvider, AI_PROVIDER_DEFAULTS
 from .tokens import record_usage
 from .errors import AIProviderUnavailableError
 
@@ -134,6 +134,12 @@ def _chat_extra_body(extra_body: dict, include_temperature: bool, use_max_comple
     if other_token_param in body:
         body.setdefault(token_param, body.pop(other_token_param))
     return body
+
+
+def _chat_response_text(response: Any) -> str:
+    if not response.choices:
+        return ""
+    return response.choices[0].message.content or ""
 
 
 class AIClient(ABC):
@@ -320,7 +326,7 @@ class _OpenAIChatClient(AIClient):
                 input_tokens=getattr(usage, "prompt_tokens", 0),
                 output_tokens=getattr(usage, "completion_tokens", 0),
             )
-        return response.choices[0].message.content
+        return _chat_response_text(response)
 
     async def _do_request(
         self,
@@ -554,7 +560,7 @@ class LiteLLMClient(AIClient):
                 input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
                 output_tokens=getattr(usage, "completion_tokens", 0) or 0,
             )
-        return response.choices[0].message.content or ""
+        return _chat_response_text(response)
 
     async def _do_request(self, system: str, user: str, temperature: float, max_tokens: int):
         request_kwargs: Dict[str, Any] = {
@@ -625,8 +631,8 @@ def _create_single_client(config: AIConfig) -> AIClient:
 class ChainedAIClient(AIClient):
     """Chain multiple AI clients with automatic fallback.
 
-    When a provider fails with a retryable error (rate limit, auth/quota,
-    service unavailable, or empty response), automatically falls back to
+    When a provider fails with a retryable error (rate limit, auth, billing
+    or quota, server error, or empty response), automatically falls back to
     the next provider in the chain.
 
     Clients are created lazily so that missing API keys for downstream
@@ -688,6 +694,11 @@ class ChainedAIClient(AIClient):
             (OpenAIConnectionError, AnthropicConnectionError, httpx.RequestError),
         ):
             return True
+        # OpenAI, Anthropic and LiteLLM errors have status_code; google-genai has code.
+        status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        if isinstance(status, int) and 100 <= status <= 599:
+            return status in {401, 402, 403, 429} or status >= 500
+        # No HTTP status, so go by the error text.
         msg = str(exc).lower()
         if "429" in msg or "rate limit" in msg:
             return True
@@ -749,7 +760,7 @@ def _create_chained_client(config: AIConfig) -> ChainedAIClient:
     return ChainedAIClient(chain_configs)
 
 
-def create_ai_client(config: AIConfig) -> AIClient:
+def create_ai_client(config: AIConfig | AIModelList) -> AIClient:
     """Factory function to create appropriate AI client.
 
     Args:
@@ -761,6 +772,11 @@ def create_ai_client(config: AIConfig) -> AIClient:
     Raises:
         ValueError: If provider is not supported
     """
+    if isinstance(config, AIModelList):
+        configs = config.client_configs()
+        if len(configs) > 1:
+            return ChainedAIClient(configs)
+        return _create_single_client(configs[0])
     if config.provider_chain:
         return _create_chained_client(config)
     return _create_single_client(config)

@@ -770,7 +770,7 @@ class HorizonOrchestrator:
                     f"      {self.icons['detail']} {label}: "
                     f"{final_counts.get(group_key, 0)}/{group.limit}"
                 )
-            if (
+            if default_group not in digest.category_groups and (
                 final_counts.get(default_group, 0)
                 or digest.default_group_limit is not None
             ):
@@ -905,4 +905,10 @@ class HorizonOrchestrator:
             throttle_sec=self.config.ai.throttle_sec,
         )
 
-        return await analyzer.analyze_batch(items)
+        analyzed = await analyzer.analyze_batch(items)
+        # Zero is a valid score; only missing scores indicate failed analysis.
+        if items and not any(filtering.score_of(item) >= 0 for item in analyzed):
+            raise RuntimeError(
+                f"AI analysis failed for all {len(items)} items: no valid scores returned."
+            )
+        return analyzed

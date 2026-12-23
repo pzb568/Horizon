@@ -154,6 +154,49 @@ Common API key variable names:
 | DeepSeek | `DEEPSEEK_API_KEY` |
 | Atlas Cloud | `ATLASCLOUD_API_KEY` |
 
+**Ordered model fallback**:
+
+Use `ai.models` instead of top-level `provider`, `model`, `api_key_env` or
+`provider_chain` to choose each model and endpoint explicitly. Existing
+single-model and `provider_chain` configurations still work without changes.
+
+```json
+{
+  "ai": {
+    "models": [
+      {
+        "provider": "deepseek",
+        "model": "deepseek-v4-flash",
+        "api_key_env": "DEEPSEEK_API_KEY"
+      },
+      {
+        "provider": "openai",
+        "model": "gpt-5-mini",
+        "api_key_env": "OPENAI_API_KEY"
+      },
+      {
+        "provider": "openai",
+        "model": "qwen3.5",
+        "base_url": "https://example.com/v1",
+        "api_key_env": "QWEN_API_KEY"
+      }
+    ],
+    "temperature": 0.3,
+    "languages": ["zh"]
+  }
+}
+```
+
+Replace the example URL with your own OpenAI-compatible endpoint. Each request
+starts at the first entry. On an empty response, rate limit, billing error
+(HTTP 402), server error (HTTP 5xx), connection failure or other supported
+fallback error, Horizon sends the same prompts to the next entry. The first
+nonblank response wins. Other errors stop the request.
+
+The list must contain at least one entry. Providers may repeat. Set connection
+options and `extra_body` on each entry; keep `temperature`, `max_tokens`,
+`languages`, throttling and concurrency settings on `ai`.
+
 **Anthropic Claude**:
 
 ```json
@@ -300,7 +343,7 @@ Use the [DashScope compatible-mode](https://help.aliyun.com/zh/dashscope/develop
 }
 ```
 
-Create a key in the [Atlas Cloud console](https://console.atlascloud.ai/api-keys) and set `ATLASCLOUD_API_KEY` in your `.env`. The default `base_url` is `https://api.atlascloud.ai/v1`. Model ids use the `vendor/model` form; list the current ones with `GET https://api.atlascloud.ai/v1/models`.
+Create a key in the [Atlas Cloud console](https://console.atlascloud.ai/api-keys?utm_source=github&utm_medium=link&utm_campaign=Horizon) and set `ATLASCLOUD_API_KEY` in your `.env`. The default `base_url` is `https://api.atlascloud.ai/v1`. Model ids use the `vendor/model` form; list the current ones with `GET https://api.atlascloud.ai/v1/models`.
 
 **Ollama**:
 
@@ -682,9 +725,13 @@ digest limits:
   `categories` lists then contain profile IDs.
 - `default_group`: Group key for items whose category (or profile, with
   `group_by: "profile"`) does not match any configured group. Default is
-  `other`.
-- `default_group_limit`: Optional positive limit for unmatched items. If omitted,
-  unmatched items are unlimited except for `max_items`.
+  `other`. Use a different key, such as `uncategorized`, if `category_groups`
+  already defines an `other` quota and you want unmatched items counted
+  separately. Reusing a key makes matched and unmatched items share that
+  configured group's limit.
+- `default_group_limit`: Optional positive limit for unmatched items. It applies
+  only when `default_group` is not a key in `category_groups`. In that case, if
+  this limit is omitted, unmatched items are unlimited except for `max_items`.
 
 Balanced digest filtering runs after configured profile filtering and topic
 deduplication, but before enrichment. This reduces enrichment calls to only the
@@ -965,7 +1012,7 @@ To keep the group chat compact while still allowing readers to browse the full b
 }
 ```
 
-With this layout, Horizon sends one interactive card containing the overview and one collapsed panel per selected item. Each panel can be expanded in Feishu to read the full item detail. The regular `request_body` template is ignored for this rendered card.
+With this layout, Horizon sends one interactive card containing the overview and one collapsed panel per selected item. Each panel can be expanded in Feishu to read the full item detail. The regular `request_body` template is ignored for this rendered card. Failure and manual notifications are sent as a plain card with the message title and text, unless you set `request_body`, which is then used for them.
 
 ```json
 {

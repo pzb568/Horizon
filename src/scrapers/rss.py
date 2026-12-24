@@ -10,18 +10,19 @@ import re
 from datetime import datetime, timezone
 from typing import List, Optional
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 import feedparser
 
 from .base import URL_IS_FALLBACK_KEY, BaseScraper, FetchResult
+from .. import __version__
 from ..extractors import ExtractorRegistry
 from ..models import ContentItem, SourceType, RSSSourceConfig
 
 logger = logging.getLogger(__name__)
 
 # Identify feed requests: some publishers reject httpx's default User-Agent.
-RSS_USER_AGENT = "Horizon/0.1.0 (+https://github.com/Thysrael/Horizon)"
+RSS_USER_AGENT = f"Horizon/{__version__} (+https://github.com/Thysrael/Horizon)"
 MAX_CONCURRENT_FEEDS = 3
 
 # Rate-limited feeds (e.g. Reddit RSS answers bursts with 429) are retried with
@@ -93,6 +94,28 @@ def _rate_limit_delay(response: httpx.Response, attempt: int) -> float:
         except (TypeError, ValueError, OverflowError):
             delay = RATE_LIMIT_BACKOFF_SEC * attempt
     return max(0.0, min(delay, RATE_LIMIT_MAX_WAIT_SEC))
+
+
+def _link_entries(response: httpx.Response, base_url: str, entries: list) -> list:
+    """Resolve relative document bases without changing entry identity or content."""
+    location = response.headers.get("content-location", "")
+    if location:
+        # With an absolute Content-Location, feedparser already resolved xml:base.
+        if urlsplit(location).scheme:
+            return entries
+    else:
+        # Only strip padding for UTF-16/32 feeds.
+        data = response.content
+        if b"\x00" in data:
+            data = data.replace(b"\x00", b"")
+        if b"xml:base" not in data:
+            return entries
+
+    # Supply the document URL before feedparser normalizes away leading ../ segments.
+    headers = dict(response.headers)
+    headers["content-location"] = urljoin(base_url, location)
+    resolved = feedparser.parse(response.content, response_headers=headers)
+    return resolved.entries if len(resolved.entries) == len(entries) else entries
 
 
 class RSSScraper(BaseScraper):
@@ -193,7 +216,10 @@ class RSSScraper(BaseScraper):
             raise ValueError("Invalid RSS/Atom feed")
 
         feed_id = _feed_id(str(source.url), safe_feed_url)
-        for ordinal, entry in enumerate(feed.entries, start=1):
+        link_base = _sanitize_feed_url(str(response.url)) if response.history else safe_feed_url
+        link_entries = _link_entries(response, link_base, feed.entries)
+        pairs = zip(feed.entries, link_entries, strict=True)
+        for ordinal, (entry, link_entry) in enumerate(pairs, start=1):
             try:
                 published_at = self._parse_date(entry)
                 if not published_at or published_at < since:
@@ -207,15 +233,6 @@ class RSSScraper(BaseScraper):
                 entry_hash = hashlib.sha256(str(entry_id).encode("utf-8")).hexdigest()[:16]
                 content = self._extract_content(entry)
 
-                if source.content_extractor and self._extractors:
-                    extractor = self._extractors.get(source.content_extractor)
-                    if extractor:
-                        url = entry.get("link", "")
-                        if url:
-                            full = await extractor.extract(url, self.client)
-                            if full:
-                                content = full
-
                 raw_link = entry.get("link")
                 link_missing = raw_link is None or (
                     isinstance(raw_link, str) and not raw_link.strip()
@@ -223,7 +240,16 @@ class RSSScraper(BaseScraper):
                 if link_missing:
                     item_url = safe_feed_url
                 else:
-                    item_url = raw_link
+                    link = link_entry.get("link") or raw_link
+                    item_url = urljoin(link_base, link)
+
+                if not link_missing and source.content_extractor and self._extractors:
+                    extractor = self._extractors.get(source.content_extractor)
+                    if extractor:
+                        full = await extractor.extract(item_url, self.client)
+                        if full:
+                            content = full
+
                 metadata = {
                     "feed_name": source.name,
                     "category": source.category,

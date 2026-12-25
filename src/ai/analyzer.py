@@ -88,7 +88,8 @@ class ContentAnalyzer:
     @retry(
         retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(AIProviderUnavailableError),
         stop=stop_after_attempt(3),
-        wait=wait_exponential(min=2, max=10)
+        wait=wait_exponential(min=2, max=10),
+        reraise=True,
     )
     async def _analyze_item(self, item: ContentItem) -> None:
         """Analyze a single content item.
@@ -97,8 +98,8 @@ class ContentAnalyzer:
             item: Content item to analyze (modified in-place)
         """
         profile = await self.classifier.resolve(item)
-        if item.processing:
-            item.processing.artifacts.clear()
+        assert item.processing is not None, "ContentClassifier.resolve must initialize processing"
+        item.processing.artifacts.clear()
 
         selected_content = select_content(
             item.content or "",
@@ -170,16 +171,13 @@ class ContentAnalyzer:
                 item.id,
                 failure,
             )
-            if item.processing:
-                item.processing.analysis = ContentAnalysis(
-                    score=None,
-                    reason="Analysis response parse failed",
-                    summary=item.title,
-                )
-            return
+            result = ContentAnalysis(
+                score=None,
+                reason="Analysis response parse failed",
+                summary=item.title,
+            )
 
-        if item.processing:
-            item.processing.analysis = result
+        item.processing.analysis = result
 
     @classmethod
     def _validate_analysis_response(

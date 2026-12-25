@@ -3,16 +3,22 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from io import StringIO
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
-import pytest
 import httpx
+import pytest
 from rich.console import Console
 
-from src.models import ContentItem, SourceType
-from src.orchestrator import FetchReport, HorizonOrchestrator, SourceFetchOutcome
+from src.cli.icons import get_icons
+from src.models import (
+    SOURCE_REGISTRY, Config, ContentItem, SourceType,
+    GitHubSourceConfig, HackerNewsConfig, RSSSourceConfig, RedditConfig,
+    RedditSubredditConfig, TelegramConfig, TelegramChannelConfig, GDELTConfig,
+    GoogleNewsConfig,
+)
+from src.orchestrator import HorizonOrchestrator
 from src.scrapers.base import FetchResult
+from src.scrapers.collector import FetchReport, SourceCollector, SourceFetchOutcome
 from src.scrapers.github import GitHubScraper
 from src.scrapers.hackernews import HackerNewsScraper
 from src.scrapers.rss import RSSScraper
@@ -20,11 +26,11 @@ from src.scrapers.reddit import RedditScraper
 from src.scrapers.telegram import TelegramScraper
 from src.scrapers.gdelt import GDELTScraper
 from src.scrapers.google_news import GoogleNewsScraper
-from src.models import (
-    GitHubSourceConfig, HackerNewsConfig, RSSSourceConfig, RedditConfig,
-    RedditSubredditConfig, TelegramConfig, TelegramChannelConfig, GDELTConfig,
-    GoogleNewsConfig,
-)
+from src.scrapers.openbb import OpenBBScraper
+from src.scrapers.twitter import TwitterScraper
+from src.scrapers.twitter_playwright import TwitterPlaywrightScraper
+from src.services.publisher import DigestPublisher
+from src.storage.manager import StorageManager
 
 
 SINCE = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -42,99 +48,157 @@ def make_item(item_id: str) -> ContentItem:
     )
 
 
-def make_orchestrator() -> HorizonOrchestrator:
-    orchestrator = object.__new__(HorizonOrchestrator)
-    orchestrator.console = Console(file=StringIO())
-    orchestrator.last_fetch_report = None
-    orchestrator.webhook_notifier = None
-    orchestrator.wechat_notifier = None
-    return orchestrator
+def make_config(**sources) -> Config:
+    return Config.model_validate({
+        "ai": {"provider": "openai", "model": "test", "api_key_env": "TEST_API_KEY"},
+        "sources": {
+            "hackernews": {"enabled": False},
+            "reddit": {"enabled": False},
+            "telegram": {"enabled": False},
+            **sources,
+        },
+    })
 
 
-def make_sources(**overrides):  # type: ignore[no-untyped-def]
-    values = {
-        "github": [],
-        "hackernews": SimpleNamespace(enabled=False),
-        "rss": [],
-        "reddit": SimpleNamespace(enabled=False),
-        "telegram": SimpleNamespace(enabled=False),
-        "twitter": None,
-        "openbb": None,
-        "ossinsight": SimpleNamespace(enabled=False),
-        "gdelt": None,
-        "google_news": None,
-    }
-    values.update(overrides)
-    return SimpleNamespace(**values)
+def make_collector(**sources) -> SourceCollector:
+    return SourceCollector(make_config(**sources), Console(file=StringIO()), get_icons())
 
 
-class StubScraper:
-    def __init__(self, result=None, error: Exception | None = None):  # type: ignore[no-untyped-def]
-        self.result = [] if result is None else result
-        self.error = error
+@pytest.fixture
+def orchestrator(tmp_path) -> HorizonOrchestrator:
+    pipeline = HorizonOrchestrator(
+        make_config(), StorageManager(str(tmp_path)), console=Console(file=StringIO())
+    )
+    pipeline.publisher = Mock(spec=DigestPublisher)
+    return pipeline
 
-    async def fetch(self, since):  # type: ignore[no-untyped-def]
-        if self.error:
-            raise self.error
-        return FetchResult(items=self.result, successful=1)
+
+@pytest.mark.parametrize("mode,twitter", [("apify", TwitterScraper), ("playwright", TwitterPlaywrightScraper)])
+def test_collector_wires_registered_sources(monkeypatch, mode, twitter) -> None:
+    monkeypatch.setattr(OpenBBScraper, "_try_import_obb", staticmethod(lambda: None))
+    collector = make_collector(
+        github=[{"type": "user_events", "username": "test"}],
+        hackernews={"enabled": True},
+        rss=[{"name": "feed", "url": "https://example.com/feed"}],
+        reddit={"subreddits": [{"subreddit": "python"}]},
+        telegram={"channels": [{"channel": "updates"}]},
+        twitter={"mode": mode, "users": ["example"]},
+        openbb={"watchlists": [{"name": "tech", "symbols": ["NVDA"]}]},
+        gdelt={"enabled": True},
+        google_news={"enabled": True},
+    )
+
+    scrapers = dict(collector._scrapers(Mock(spec=httpx.AsyncClient)))
+
+    assert len(scrapers) == len(SOURCE_REGISTRY)
+    assert [type(scraper) for scraper in scrapers.values()] == [
+        GitHubScraper, HackerNewsScraper, RSSScraper, RedditScraper, TelegramScraper,
+        twitter, OpenBBScraper, GDELTScraper, GoogleNewsScraper,
+    ]
+    assert scrapers["RSS Feeds"]._extractors.get("trafilatura") is not None
+
+
+def test_unconfigured_sources_do_not_mask_failure_of_only_active_source(monkeypatch) -> None:
+    config = Config.model_validate({
+        "ai": {"provider": "openai", "model": "test", "api_key_env": "TEST_API_KEY"},
+        "sources": {
+            "github": [{"type": "user_events", "username": "alice", "enabled": False}],
+            "rss": [{"name": "off", "url": "https://example.com/feed", "enabled": False}],
+        },
+    })
+    # Defaults enable Hacker News, plus Reddit and Telegram without any targets.
+    collector = SourceCollector(config, Console(file=StringIO()), get_icons())
+    monkeypatch.setattr(HackerNewsScraper, "fetch", AsyncMock(side_effect=ValueError("unavailable")))
+
+    report = asyncio.run(collector.fetch(SINCE))
+
+    assert report.status == "failure"
+    assert [outcome.source_name for outcome in report.outcomes] == ["Hacker News"]
+
+
+def test_no_active_targets_is_not_an_empty_success() -> None:
+    collector = make_collector(
+        reddit={"subreddits": [{"subreddit": "python", "enabled": False}]},
+        telegram={"channels": [{"channel": "news", "enabled": False}]},
+        twitter={"users": ["  "], "keywords": []},
+        openbb={"watchlists": [{"name": "empty", "symbols": []}]},
+        gdelt={"enabled": True, "query": " "},
+        google_news={"enabled": True, "query": ""},
+    )
+
+    assert not list(collector._scrapers(Mock(spec=httpx.AsyncClient)))
+
+
+def test_concurrent_fetch_shares_client_and_preserves_registry_order(monkeypatch) -> None:
+    collector = make_collector(
+        github=[{"type": "user_events", "username": "test"}], hackernews={"enabled": True}
+    )
+    hn_done = asyncio.Event()
+    clients = []
+
+    async def github(self, since):
+        clients.append(self.client)
+        await hn_done.wait()
+        return FetchResult(items=[make_item("github")])
+
+    async def hackernews(self, since):
+        clients.append(self.client)
+        hn_done.set()
+        return FetchResult(items=[make_item("hn")])
+
+    monkeypatch.setattr(GitHubScraper, "fetch", github)
+    monkeypatch.setattr(HackerNewsScraper, "fetch", hackernews)
+    report = asyncio.run(asyncio.wait_for(collector.fetch(SINCE), timeout=2))
+
+    assert [item.id for item in report.items] == ["github", "hn"]
+    assert [outcome.source_name for outcome in report.outcomes] == ["GitHub", "Hacker News"]
+    assert clients[0] is clients[1]
+    assert clients[0].is_closed
+
+
+def test_fetch_all_sources_still_returns_items(orchestrator, monkeypatch) -> None:
+    items = [make_item("story")]
+    report = FetchReport([SourceFetchOutcome("RSS Feeds", "success", items)])
+    fetch = AsyncMock(return_value=report)
+    monkeypatch.setattr(orchestrator.collector, "fetch", fetch)
+
+    assert asyncio.run(orchestrator.fetch_all_sources(SINCE)) == items
+    fetch.assert_awaited_once_with(SINCE)
 
 
 def test_all_success_empty_has_normal_success_report(monkeypatch) -> None:
-    orchestrator = make_orchestrator()
-    orchestrator.config = SimpleNamespace(  # type: ignore[assignment]
-        sources=make_sources(github=[object()]), extractors={}
-    )
-    monkeypatch.setattr(
-        "src.orchestrator.GitHubScraper",
-        lambda config, client: StubScraper(),
-    )
+    collector = make_collector(github=[{"type": "user_events", "username": "test"}])
+    monkeypatch.setattr(GitHubScraper, "fetch", AsyncMock(return_value=FetchResult(successful=1)))
 
-    items = asyncio.run(orchestrator.fetch_all_sources(SINCE))
+    report = asyncio.run(collector.fetch(SINCE))
 
-    assert items == []
-    assert orchestrator.last_fetch_report is not None
-    assert orchestrator.last_fetch_report.status == "success"
-    assert orchestrator.last_fetch_report.all_failed is False
-    assert orchestrator.last_fetch_report.to_dict()["empty"] == 1
+    assert report.items == []
+    assert report.status == "success"
+    assert not report.all_failed
+    assert report.to_dict()["empty"] == 1
 
 
 def test_enabled_ossinsight_is_skipped_with_warning() -> None:
-    orchestrator = make_orchestrator()
-    orchestrator.config = SimpleNamespace(  # type: ignore[assignment]
-        sources=make_sources(ossinsight=SimpleNamespace(enabled=True)), extractors={}
-    )
+    collector = make_collector(ossinsight={"enabled": True})
 
-    items = asyncio.run(orchestrator.fetch_all_sources(SINCE))
+    report = asyncio.run(collector.fetch(SINCE))
 
-    assert items == []
-    assert orchestrator.last_fetch_report is not None
-    assert orchestrator.last_fetch_report.outcomes == []
-    assert "OSS Insight API was shut down" in orchestrator.console.file.getvalue()
+    assert report.status == "not_attempted"
+    assert report.items == []
+    assert "OSS Insight API was shut down" in collector.console.file.getvalue()
 
 
 def test_partial_failure_keeps_items_and_source_names(monkeypatch) -> None:
-    orchestrator = make_orchestrator()
+    collector = make_collector(
+        github=[{"type": "user_events", "username": "test"}], hackernews={"enabled": True}
+    )
     kept = make_item("kept")
-    orchestrator.config = SimpleNamespace(  # type: ignore[assignment]
-        sources=make_sources(
-            github=[object()], hackernews=SimpleNamespace(enabled=True)
-        ),
-        extractors={},
-    )
-    monkeypatch.setattr(
-        "src.orchestrator.GitHubScraper",
-        lambda config, client: StubScraper([kept]),
-    )
-    monkeypatch.setattr(
-        "src.orchestrator.HackerNewsScraper",
-        lambda config, client: StubScraper(error=ValueError("unavailable")),
-    )
+    monkeypatch.setattr(GitHubScraper, "fetch", AsyncMock(return_value=FetchResult(items=[kept])))
+    monkeypatch.setattr(HackerNewsScraper, "fetch", AsyncMock(side_effect=ValueError("unavailable")))
 
-    items = asyncio.run(orchestrator.fetch_all_sources(SINCE))
+    report = asyncio.run(collector.fetch(SINCE))
 
-    assert items == [kept]
-    assert orchestrator.last_fetch_report is not None
-    report = orchestrator.last_fetch_report
+    assert report.items == [kept]
     assert [outcome.source_name for outcome in report.outcomes] == ["GitHub", "Hacker News"]
     assert report.status == "partial_failure"
     assert report.failed_count == 1
@@ -143,16 +207,7 @@ def test_partial_failure_keeps_items_and_source_names(monkeypatch) -> None:
     assert source_reports[1]["error"] == "ValueError: unavailable"
 
 
-@pytest.mark.parametrize("channel", ["webhook_notifier", "wechat_notifier"])
-def test_native_run_raises_when_every_attempted_source_failed(monkeypatch, channel) -> None:
-    orchestrator = make_orchestrator()
-    orchestrator.config = SimpleNamespace(  # type: ignore[assignment]
-        email=None,
-        collection=SimpleNamespace(time_window_hours=24),
-    )
-    orchestrator.email_manager = None
-    send_failure = AsyncMock()
-    setattr(orchestrator, channel, SimpleNamespace(send_failure=send_failure))
+def test_native_run_raises_when_every_attempted_source_failed(orchestrator, monkeypatch) -> None:
     report = FetchReport(
         [
             SourceFetchOutcome("GitHub", "failure", error="RuntimeError: down"),
@@ -160,39 +215,40 @@ def test_native_run_raises_when_every_attempted_source_failed(monkeypatch, chann
         ]
     )
 
-    async def fetch_all_sources(since):  # type: ignore[no-untyped-def]
-        orchestrator.last_fetch_report = report
-        return []
+    monkeypatch.setattr(orchestrator.collector, "fetch", AsyncMock(return_value=report))
 
-    monkeypatch.setattr(orchestrator, "fetch_all_sources", fetch_all_sources)
-
-    with pytest.raises(RuntimeError, match="All 2 attempted sources failed.*GitHub.*RSS Feeds"):
+    with pytest.raises(RuntimeError, match="All 2 attempted sources failed.*GitHub.*RSS Feeds") as exc:
         asyncio.run(orchestrator.run())
 
-    send_failure.assert_awaited_once()
+    orchestrator.publisher.notify_failure.assert_awaited_once_with(exc.value)
+    orchestrator.publisher.publish.assert_not_awaited()
 
 
-def test_native_run_treats_all_success_empty_as_no_content(monkeypatch) -> None:
-    orchestrator = make_orchestrator()
-    orchestrator.config = SimpleNamespace(  # type: ignore[assignment]
-        email=None,
-        collection=SimpleNamespace(time_window_hours=24),
-    )
-    orchestrator.email_manager = None
-    send_failure = AsyncMock()
-    orchestrator.webhook_notifier = SimpleNamespace(send_failure=send_failure)  # type: ignore[assignment]
-
-    async def fetch_all_sources(since):  # type: ignore[no-untyped-def]
-        orchestrator.last_fetch_report = FetchReport(
-            [SourceFetchOutcome("RSS Feeds", "empty")]
-        )
-        return []
-
-    monkeypatch.setattr(orchestrator, "fetch_all_sources", fetch_all_sources)
+def test_native_run_treats_all_success_empty_as_no_content(orchestrator, monkeypatch) -> None:
+    report = FetchReport([SourceFetchOutcome("RSS Feeds", "empty")])
+    monkeypatch.setattr(orchestrator.collector, "fetch", AsyncMock(return_value=report))
 
     asyncio.run(orchestrator.run())
 
-    send_failure.assert_not_awaited()
+    orchestrator.publisher.notify_failure.assert_not_awaited()
+    orchestrator.publisher.publish.assert_not_awaited()
+
+
+def test_native_run_reports_source_count_before_deduplication(orchestrator, monkeypatch) -> None:
+    story = make_item("story")
+    duplicate = story.model_copy(update={"id": "duplicate", "source_type": SourceType.HACKERNEWS})
+    report = FetchReport([
+        SourceFetchOutcome("RSS Feeds", "success", [story]),
+        SourceFetchOutcome("Hacker News", "success", [duplicate]),
+    ])
+    monkeypatch.setattr(orchestrator.collector, "fetch", AsyncMock(return_value=report))
+    analyze = AsyncMock(return_value=[])
+    monkeypatch.setattr(orchestrator, "analyze_items", analyze)
+
+    asyncio.run(orchestrator.run())
+
+    assert len(analyze.await_args.args[0]) == 1
+    assert orchestrator.publisher.publish.await_args.kwargs["total_fetched"] == 2
 
 
 @pytest.mark.parametrize("scraper_type,config,empty_payload", [
@@ -213,7 +269,7 @@ def test_real_scrapers_distinguish_empty_responses_from_http_failure(scraper_typ
 
     async def fetch():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-            return await make_orchestrator()._fetch_with_progress(
+            return await make_collector().fetch_source(
                 scraper_type.__name__, scraper_type(config, client), SINCE
             )
 
@@ -250,7 +306,7 @@ def test_rss_partial_failure_keeps_successful_feed_and_diagnostics(has_items):
                 RSSSourceConfig(name="bad", url="https://example.com/bad"),
                 RSSSourceConfig(name="good", url="https://example.com/good"),
             ], client)
-            return await make_orchestrator()._fetch_with_progress("RSS", scraper, SINCE)
+            return await make_collector().fetch_source("RSS", scraper, SINCE)
 
     outcome = asyncio.run(fetch())
     report = FetchReport([outcome])

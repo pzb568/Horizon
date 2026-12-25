@@ -3,7 +3,7 @@ import imaplib
 from email import message_from_bytes
 from email.mime.multipart import MIMEMultipart
 from email.policy import default
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -193,12 +193,14 @@ def test_send_daily_summary_does_not_double_escape_summary_text(monkeypatch):
     manager = EmailManager(_email_config())
     manager.send_daily_summary(summary, "Daily", ["user@example.com"])
 
-    html_part = FakeSMTP.instances[0].messages[0].get_payload()[1]
+    text_part, html_part = FakeSMTP.instances[0].messages[0].get_payload()
+    text_body = text_part.get_payload(decode=True).decode()
+    assert "Anthropic's \"memory\" post: R&amp;D" in text_body
     html_body = html_part.get_payload(decode=True).decode()
     assert "&amp;#x27;" not in html_body
     assert "&amp;quot;" not in html_body
     assert "&amp;amp;" not in html_body
-    assert "Anthropic&#x27;s &quot;memory&quot; post: R&amp;D" in html_body
+    assert "Anthropic's \"memory\" post: R&amp;D" in html_body
     assert "<script>" not in html_body
     assert "<blockquote>\n<p>From 9 items</p>\n</blockquote>" in html_body
     assert "&gt; not a quote" in html_body
@@ -325,12 +327,61 @@ def test_check_subscriptions_handles_unsubscribe_before_fetch_marks_seen(
     manager.check_subscriptions(storage)
     manager.check_subscriptions(storage)
 
+    assert mail.fetch.call_count == len(subjects)
     storage.remove_subscriber.assert_called_once_with("leaving@example.com")
     if include_subscription:
         storage.add_subscriber.assert_called_once_with("joining@example.com")
     else:
         storage.add_subscriber.assert_not_called()
     assert reply.call_count == 1 + int(include_subscription)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected_replies"),
+    [
+        ("UNSUBSCRIBE", "SUBSCRIBE", ["Unsubscribed from Horizon", "Subscribed to Horizon"]),
+        ("SUBSCRIBE", "UNSUBSCRIBE", ["Subscribed to Horizon", "Unsubscribed from Horizon"]),
+    ],
+)
+def test_check_subscriptions_applies_requests_in_numeric_order(
+    monkeypatch, tmp_path, first, second, expected_replies
+):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    storage = StorageManager(str(tmp_path))
+    address = "reader@example.com"
+    if first == "UNSUBSCRIBE":
+        storage.add_subscriber(address)
+
+    subjects = {b"9": first, b"10": second}
+    mail = Mock(spec=imaplib.IMAP4_SSL)
+    mail.select.return_value = ("OK", [b"10"])
+    # SUBSCRIBE is also a substring of UNSUBSCRIBE.
+    mail.search.side_effect = [
+        ("OK", [b"10 9"]),
+        ("OK", [b"9" if first == "UNSUBSCRIBE" else b"10"]),
+    ]
+
+    def fetch(message_id, query):
+        subject = subjects[message_id]
+        message = f"From: {address}\r\nSubject: {subject}\r\n\r\n".encode()
+        return "OK", [(message_id, message), b")"]
+
+    mail.fetch.side_effect = fetch
+    monkeypatch.setattr("src.services.email.imaplib.IMAP4_SSL", Mock(return_value=mail))
+    manager = EmailManager(_email_config())
+    reply = Mock()
+    monkeypatch.setattr(manager, "_send_reply", reply)
+
+    manager.check_subscriptions(storage)
+
+    assert storage.load_subscribers() == ([address] if second == "SUBSCRIBE" else [])
+    assert [c.args[1] for c in reply.call_args_list] == expected_replies
+    mail.assert_has_calls([
+        call.search(None, '(UNSEEN SUBJECT "SUBSCRIBE")'),
+        call.search(None, '(UNSEEN SUBJECT "UNSUBSCRIBE")'),
+        call.fetch(b"9", "(RFC822)"),
+        call.fetch(b"10", "(RFC822)"),
+    ])
 
 
 @pytest.mark.parametrize("keyword", ["SUBSCRIBE", "UNSUBSCRIBE"])

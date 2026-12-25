@@ -10,11 +10,10 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
 
-from .._cli import add_data_dir_arguments, add_log_level_argument
-from ..logging_config import configure_logging
-
 from ..ai.summarizer import DailySummarizer
-from ..console_icons import IconStyle, get_icons
+from ..cli.arguments import add_data_dir_arguments, add_log_level_argument
+from ..cli.icons import IconStyle, get_icons
+from ..cli.logging import configure_logging
 from ..models import (
     ClassificationResult,
     ContentAnalysis,
@@ -23,6 +22,7 @@ from ..models import (
     ContentItem,
     ProcessingResult,
     SourceType,
+    WebhookConfig,
 )
 from ..storage.manager import ConfigError, StorageManager
 from .webhook import WebhookNotifier
@@ -129,7 +129,7 @@ def _preview_message(
 
 
 async def _run_test(
-    webhook_config,
+    webhook_config: WebhookConfig,
     lang: str,
     dry_run: bool,
     delivery_override: str | None = None,
@@ -196,7 +196,7 @@ async def _run_test(
         return
 
     console.print(f"\n[bold]── Sending Test Notification (lang={lang}) ──[/bold]")
-    await notifier.send_daily_summary(
+    results = await notifier.send_daily_summary(
         summary=summary,
         important_items=items,
         all_items_count=len(items),
@@ -204,6 +204,8 @@ async def _run_test(
         lang=lang,
         summarizer=summarizer,
     )
+    if any(not result.sent for result in results):
+        sys.exit(1)
 
 
 def main() -> None:

@@ -22,6 +22,42 @@ If you want to contribute code or docs:
 
 Please keep pull requests focused and easy to review.
 
+### Where to put code
+
+- Give each module a clear responsibility. For example, the orchestrator decides when to publish; the publisher decides how to deliver a digest.
+- Keep related behavior together. Changing how one source parses a feed should rarely require edits to the rest of the pipeline.
+- Keep a helper near its caller until another part of Horizon needs the same behavior.
+- Use public interfaces across packages. Avoid circular imports and dependencies on another package's private helpers.
+- Treat the current layout as a guide. If a new responsibility doesn't fit an existing module, introduce one and explain the boundary in your PR.
+
+### PR titles and commits
+
+We recommend [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
+for PR titles and commits on `main`: `type(scope): description`. The scope is
+optional. Use a short English description that says what the change does:
+
+- `feat(profiles): add a finance news profile`
+- `fix(rss): resolve relative article links after redirects`
+- `perf(ai): reuse prompt prefixes across languages`
+- `docs: explain how to configure model fallback`
+
+Use `feat` for new features, `fix` for bug fixes, and `perf` for performance
+improvements. Other common types are `docs`, `test`, `refactor`, `ci`, `build`,
+`style`, `chore`, and `revert`.
+
+For a breaking change, add `!` before the colon and explain who is affected
+and what they must do in the PR summary. For example:
+
+```text
+feat(config)!: split collection settings from digest settings
+
+BREAKING CHANGE: Move filtering.time_window_hours to collection.time_window_hours.
+```
+
+We recommend **Squash and merge** for focused PRs. Maintainers should check
+the final commit title and preserve any `BREAKING CHANGE:` footer. You don't
+need to rewrite your branch's commits or update `CHANGELOG.md` yourself.
+
 ## Contribute a Processing Profile
 
 A processing profile is a reusable editorial policy for one content domain. It

@@ -1,147 +1,30 @@
 """Main orchestrator coordinating the entire workflow."""
 
-import asyncio
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from pathlib import Path
-import re
-from typing import Dict, List, Literal, Optional
-import httpx
+from typing import List, Optional
+
 from rich.console import Console
 
-from .console_icons import get_icons
+from .cli.icons import get_icons
 from .models import Config, ContentItem
-from .storage.manager import StorageManager, safe_output_path
-from .services.email import EmailManager
-from .services.webhook import WebhookNotifier
-from .services.wechat import WeChatNotifier
-from .scrapers.base import BaseScraper
-from .scrapers.github import GitHubScraper
-from .scrapers.hackernews import HackerNewsScraper
-from .scrapers.rss import RSSScraper
-from .scrapers.reddit import RedditScraper
-from .scrapers.telegram import TelegramScraper
-from .scrapers.twitter import TwitterScraper
-from .scrapers.twitter_playwright import TwitterPlaywrightScraper
-from .scrapers.openbb import OpenBBScraper
-from .scrapers.gdelt import GDELTScraper
-from .scrapers.google_news import GoogleNewsScraper
+from .storage.manager import StorageManager
+from .services.publisher import DigestPublisher
+from .scrapers.collector import FetchReport, SourceCollector, sub_source_label
 from .ai.client import AIClient, create_ai_client
-from .ai.errors import AIProviderUnavailableError
 from .ai.analyzer import ContentAnalyzer
-from .ai.summarizer import DailySummarizer
 from .ai.enricher import ContentEnricher, EnrichmentBatchResult
 from .ai.tokens import get_usage_snapshot
 from .processing import ProfileRegistry, deduplication, filtering
 from .processing.filtering import BalancedDigestResult
+from .processing.selection import DigestSelector, FilteringPipelineResult
 from .processing.tools import ToolRegistry
-
-
-_JEKYLL_ENDRAW_RE = re.compile(r"\{%-?\s*endraw\s*-?%\}", re.IGNORECASE)
-
-
-def _escape_jekyll_liquid(content: str) -> str:
-    """Wrap Markdown body in Liquid raw tags for GitHub Pages (Jekyll 3.x/4.x).
-
-    Neutralizes embedded ``{% endraw %}`` (including whitespace-control and
-    multiline variants) so untrusted titles or snippets cannot break out of
-    the raw block and execute Liquid tags.
-    """
-    if not content:
-        return content
-    escaped = _JEKYLL_ENDRAW_RE.sub(
-        lambda match: "{% endraw %}{{ '{%' }}" + match.group(0)[2:] + "{% raw %}",
-        content,
-    )
-    return "{% raw %}\n" + escaped + "\n{% endraw %}\n"
-
-
-@dataclass
-class FilteringPipelineResult:
-    """Items and statistics from score, topic, and digest filtering."""
-
-    items: List[ContentItem]
-    threshold_count: int
-    topic_dedup_count: int
-    topic_dedup_removed: int
-    balanced_digest: BalancedDigestResult
-    eligible_count: Optional[int] = None
-
-
-@dataclass
-class SourceFetchOutcome:
-    """Result of fetching one configured source."""
-
-    source_name: str
-    status: Literal["success", "empty", "partial_failure", "failure"]
-    items: List[ContentItem] = field(default_factory=list)
-    error: Optional[str] = None
-    failures: Dict[str, str] = field(default_factory=dict)
-
-    def to_dict(self) -> Dict[str, object]:
-        result: Dict[str, object] = {
-            "source": self.source_name,
-            "status": self.status,
-            "item_count": len(self.items),
-        }
-        if self.error is not None:
-            result["error"] = self.error
-        if self.failures:
-            result["failures"] = self.failures
-        return result
-
-
-@dataclass
-class FetchReport:
-    """Aggregate diagnostics for one fetch across configured sources."""
-
-    outcomes: List[SourceFetchOutcome] = field(default_factory=list)
-
-    @property
-    def status(self) -> Literal["not_attempted", "success", "partial_failure", "failure"]:
-        if not self.outcomes:
-            return "not_attempted"
-        if self.all_failed:
-            return "failure"
-        if self.failed_count:
-            return "partial_failure"
-        return "success"
-
-    @property
-    def failed_count(self) -> int:
-        return sum(outcome.status in {"failure", "partial_failure"} for outcome in self.outcomes)
-
-    @property
-    def all_failed(self) -> bool:
-        return bool(self.outcomes) and all(outcome.status == "failure" for outcome in self.outcomes)
-
-    def failure_message(self) -> str:
-        failures = "; ".join(
-            f"{outcome.source_name}: {outcome.error or 'unknown error'}"
-            for outcome in self.outcomes
-            if outcome.status == "failure"
-        )
-        return f"All {len(self.outcomes)} attempted sources failed ({failures})"
-
-    def to_dict(self) -> Dict[str, object]:
-        return {
-            "status": self.status,
-            "attempted": len(self.outcomes),
-            "successful": len(self.outcomes) - self.failed_count,
-            "empty": sum(outcome.status == "empty" for outcome in self.outcomes),
-            "failed": self.failed_count,
-            "partial_failure": sum(outcome.status == "partial_failure" for outcome in self.outcomes),
-            "item_count": sum(len(outcome.items) for outcome in self.outcomes),
-            "sources": [outcome.to_dict() for outcome in self.outcomes],
-        }
 
 
 class HorizonOrchestrator:
     """Orchestrates the complete workflow for content aggregation and analysis."""
-
-    icons = get_icons()
 
     def __init__(
         self,
@@ -149,6 +32,8 @@ class HorizonOrchestrator:
         storage: StorageManager,
         console: Optional[Console] = None,
         profiles: Optional[ProfileRegistry] = None,
+        *,
+        base_dir: Path | None = None,
     ):
         """Initialize orchestrator.
 
@@ -156,50 +41,34 @@ class HorizonOrchestrator:
             config: Application configuration
             storage: Storage manager
             console: Shared Rich Console instance
+            profiles: Preloaded profiles, if supplied by the caller
+            base_dir: Workspace for relative profile paths when loading profiles
         """
         self.config = config
         self.storage = storage
         self.console = console or Console(stderr=True)
         self.icons = get_icons(config.display.icon_style)
-        self.profiles = profiles or ProfileRegistry.load(
-            Path(config.processing.profiles_dir), config.processing.default_profile
-        )
-        self.profiles.validate_source_references(
-            config.sources.model_dump(mode="json")
-        )
-        for profile_id in config.processing.profile_settings:
-            self.profiles.get(profile_id)
-        if config.digest.profile_order:
-            configured_profiles = set(config.digest.profile_order)
-            unknown_profiles = configured_profiles - self.profiles.ids
-            if unknown_profiles:
-                raise ValueError(
-                    "digest.profile_order contains unknown profiles "
-                    f"({', '.join(sorted(unknown_profiles))})"
-                )
-            config.digest.profile_order.extend(
-                profile.id
-                for profile in self.profiles.profiles
-                if profile.id not in configured_profiles
-            )
-        self.profiles.validate_digest_references(config.digest)
-        self.email_manager = EmailManager(config.email, console=self.console) if config.email else None
-        self.webhook_notifier = (
-            WebhookNotifier(config.webhook, console=self.console, icons=self.icons)
-            if config.webhook and config.webhook.enabled
-            else None
-        )
-        self.wechat_notifier = (
-            WeChatNotifier(config.wechat, self.storage, console=self.console, icons=self.icons)
-            if config.wechat and config.wechat.enabled
-            else None
-        )
-        self.last_fetch_report: Optional[FetchReport] = None
+        if profiles is None:
+            profiles = ProfileRegistry.from_config(config, base_dir=base_dir)
+        else:
+            profiles.validate_config(config)
+        self.profiles = profiles
+        self.collector = SourceCollector(config, self.console, self.icons)
+        self.selector = DigestSelector(config, self.console, self.icons, get_analyzer=lambda: self.analyzer)
+        self.publisher = DigestPublisher(config, storage, self.profiles, self.console, self.icons)
 
     @cached_property
     def ai_client(self) -> AIClient:
         """Share one client and account selection across the run's AI stages."""
         return create_ai_client(self.config.ai)
+
+    @cached_property
+    def analyzer(self) -> ContentAnalyzer:
+        return ContentAnalyzer(
+            self.ai_client, self.profiles, console=self.console,
+            concurrency=self.config.ai.analysis_concurrency,
+            throttle_sec=self.config.ai.throttle_sec,
+        )
 
     async def run(self, force_hours: Optional[int] = None) -> None:
         """Execute the complete workflow.
@@ -212,357 +81,90 @@ class HorizonOrchestrator:
             f"[bold cyan]{self.icons['start']} Horizon - Starting aggregation...[/bold cyan]\n"
         )
 
-        # Check email subscriptions if configured
-        if (
-            self.email_manager
-            and self.config.email
-            and self.config.email.enabled
-            and self.config.email.imap_enabled
-        ):
-            self.console.print(f"{self.icons['email']} Checking for new email subscriptions...")
-            self.email_manager.check_subscriptions(self.storage)
+        self.publisher.check_subscriptions()
 
         try:
-            # 1. Determine time window
             since = self._determine_time_window(force_hours)
             self.console.print(
                 f"{self.icons['date']} Fetching content since: "
                 f"{since.strftime('%Y-%m-%d %H:%M:%S')}\n"
             )
 
-            # 2. Fetch content from all sources
-            all_items = await self.fetch_all_sources(since)
-            self.console.print(
-                f"{self.icons['fetched']} Fetched {len(all_items)} items from all sources\n"
-            )
+            report, merged_items = await self.collect_for_digest(since)
+            if report.status == "failure":
+                raise RuntimeError(report.failure_message())
 
-            if self.last_fetch_report and self.last_fetch_report.all_failed:
-                raise RuntimeError(self.last_fetch_report.failure_message())
-
-            if not all_items:
+            if not merged_items:
                 self.console.print("[yellow]No new content found. Exiting.[/yellow]")
                 return
 
-            # 3. Merge cross-source duplicates (same URL from different sources)
-            merged_items = self.merge_cross_source_duplicates(all_items)
-            if len(merged_items) < len(all_items):
-                self.console.print(
-                    f"{self.icons['merge']} Merged "
-                    f"{len(all_items) - len(merged_items)} cross-source duplicates "
-                    f"→ {len(merged_items)} unique items\n"
-                )
-
-            # 4. Analyze with AI
             analyzed_items = await self.analyze_items(merged_items)
             self.console.print(
                 f"{self.icons['ai']} Analyzed {len(analyzed_items)} items with AI\n"
             )
 
-            # 5. Filter, deduplicate, and balance the digest
-            filtering_result = await self.select_digest_items(
-                analyzed_items,
-            )
-            important_items = filtering_result.items
-
-            # Show per-sub-source selection breakdown
-            selected_counts: Dict[str, int] = defaultdict(int)
-            for item in important_items:
-                key = f"{item.source_type.value}/{self._sub_source_label(item)}"
-                selected_counts[key] += 1
-            for source_key, count in sorted(selected_counts.items()):
-                self.console.print(f"      {self.icons['detail']} {source_key}: {count}")
-            self.console.print("")
-
-            # 6. Search related stories + enrich with background knowledge (2nd AI pass)
-            enrichment_result = await self.enrich_items(important_items)
-            if enrichment_result.status == "failure":
+            selected = await self.select_digest_items(analyzed_items)
+            self._print_selection(selected.items)
+            enrichment = await self.enrich_items(selected.items)
+            if enrichment.status == "failure":
                 raise RuntimeError(
-                    f"Enrichment failed for all {len(important_items)} selected items: "
-                    + ", ".join(enrichment_result.failed_ids)
+                    f"Enrichment failed for all {len(selected.items)} selected items: "
+                    + ", ".join(enrichment.failed_ids)
                 )
 
-            # 7. Generate and save daily summaries for each configured language
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            for lang in self.config.ai.languages:
-                language_items = [
-                    item for item in important_items
-                    if item.processing and lang in item.processing.artifacts
-                ]
-                summarizer = DailySummarizer(
-                    profile_names=self.profiles.names,
-                    profile_order=self.config.digest.profile_order,
-                )
-                summary = await summarizer.generate_summary(language_items, today, len(all_items), language=lang)
-
-                # Save to data/summaries/
-                summary_path = self.storage.save_daily_summary(today, summary, language=lang)
-                self.console.print(
-                    f"{self.icons['save']} Saved {lang.upper()} summary to: {summary_path}\n"
-                )
-
-                # Copy to docs/ for GitHub Pages
-                try:
-                    from pathlib import Path
-
-                    post_filename = f"{today}-summary-{lang}.md"
-                    posts_dir = Path("docs/_posts")
-                    posts_dir.mkdir(parents=True, exist_ok=True)
-
-                    dest_path = safe_output_path(posts_dir, post_filename)
-
-                    # Add Jekyll front matter
-                    front_matter = (
-                        "---\n"
-                        "layout: default\n"
-                        f"title: \"Horizon Summary: {today} ({lang.upper()})\"\n"
-                        f"date: {today}\n"
-                        f"lang: {lang}\n"
-                        "---\n\n"
-                    )
-
-                    # Strip leading H1 header to avoid duplication with Jekyll title
-                    summary_content = summary
-                    first_line = summary_content.strip().split("\n")[0]
-                    if first_line.startswith("# "):
-                        parts = summary_content.split("\n", 1)
-                        if len(parts) > 1:
-                            summary_content = parts[1].strip()
-
-                    with open(dest_path, "w", encoding="utf-8") as f:
-                        f.write(front_matter + _escape_jekyll_liquid(summary_content))
-
-                    self.console.print(
-                        f"{self.icons['document']} Copied {lang.upper()} summary "
-                        f"to GitHub Pages: {dest_path}\n"
-                    )
-                except Exception as e:
-                    self.console.print(
-                        f"[yellow]{self.icons['warning']} Failed to copy "
-                        f"{lang.upper()} summary to docs/: {e}[/yellow]\n"
-                    )
-
-                # Send email if configured
-                if self.email_manager and self.config.email and self.config.email.enabled:
-                    self.console.print(
-                        f"{self.icons['email']} Sending {lang.upper()} email summary..."
-                    )
-                    subscribers = self.storage.load_subscribers()
-                    subject = f"Horizon Summary ({lang.upper()}) - {today}"
-                    self.email_manager.send_daily_summary(summary, subject, subscribers)
-
-                # Send webhook notification if configured
-                if self.webhook_notifier:
-                    await self.webhook_notifier.send_daily_summary(
-                        summary=summary,
-                        important_items=language_items,
-                        all_items_count=len(all_items),
-                        date=today,
-                        lang=lang,
-                        summarizer=summarizer,
-                    )
-                if self.wechat_notifier:
-                    await self.wechat_notifier.send_daily_summary(summary, lang)
-
-            self.console.print(
-                f"[bold green]{self.icons['success']} "
-                "Horizon completed successfully![/bold green]"
+            await self.publisher.publish(
+                selected.items,
+                total_fetched=report.total_fetched,
+                date=datetime.now(timezone.utc).date().isoformat(),
             )
-            usage = get_usage_snapshot()
-            if usage.total_tokens > 0:
-                self.console.print(
-                    f"\n{self.icons['tokens']} Token usage this run: "
-                    f"{usage.total_tokens} tokens "
-                    f"(input: {usage.total_input_tokens}, output: {usage.total_output_tokens})"
-                )
-                for provider, u in sorted(usage.per_provider.items()):
-                    if u.total <= 0:
-                        continue
-                    self.console.print(
-                        f"   {self.icons['detail']} {provider}: {u.total} tokens "
-                        f"(in: {u.input_tokens}, out: {u.output_tokens})"
-                    )
-
-        except Exception as e:
-            self.console.print(
-                f"[bold red]{self.icons['error']} Error: {e}[/bold red]"
-            )
-
-            # Send webhook failure notification if configured
-            if self.webhook_notifier:
-                await self.webhook_notifier.send_failure(
-                    date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                    error_message=str(e),
-                )
-            if self.wechat_notifier:
-                await self.wechat_notifier.send_failure(
-                    date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                    error_message=str(e),
-                )
-
+        except Exception as exc:
+            self.console.print(f"[bold red]{self.icons['error']} Error: {exc}[/bold red]")
+            await self.publisher.notify_failure(exc)
             raise
+
+        self.console.print(f"[bold green]{self.icons['success']} Horizon completed successfully![/bold green]")
+        self._print_token_usage()
+
+    def _print_selection(self, items: List[ContentItem]) -> None:
+        counts = Counter(f"{item.source_type.value}/{sub_source_label(item)}" for item in items)
+        for source, count in sorted(counts.items()):
+            self.console.print(f"      {self.icons['detail']} {source}: {count}")
+        self.console.print("")
+
+    def _print_token_usage(self) -> None:
+        usage = get_usage_snapshot()
+        if not usage.total_tokens:
+            return
+        self.console.print(
+            f"\n{self.icons['tokens']} Token usage this run: {usage.total_tokens} tokens "
+            f"(input: {usage.total_input_tokens}, output: {usage.total_output_tokens})"
+        )
+        for provider, counts in sorted(usage.per_provider.items()):
+            self.console.print(
+                f"   {self.icons['detail']} {provider}: {counts.total} tokens "
+                f"(in: {counts.input_tokens}, out: {counts.output_tokens})"
+            )
 
     def _determine_time_window(self, force_hours: Optional[int] = None) -> datetime:
         hours = force_hours if force_hours is not None else self.config.collection.time_window_hours
         return datetime.now(timezone.utc) - timedelta(hours=hours)
 
     async def fetch_all_sources(self, since: datetime) -> List[ContentItem]:
-        """Fetch content from all configured sources.
+        """List-only API for integrations. Use collector.fetch() for diagnostics."""
+        return (await self.collector.fetch(since)).items
 
-        This is a stable stage entry point for integrations such as MCP.
-
-        Args:
-            since: Fetch items published after this time
-
-        Returns:
-            List[ContentItem]: All fetched items
-        """
-        self.last_fetch_report = None
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            tasks = []
-
-            # GitHub sources
-            if self.config.sources.github:
-                github_scraper = GitHubScraper(self.config.sources.github, client)
-                tasks.append(self._fetch_with_progress("GitHub", github_scraper, since))
-
-            # Hacker News
-            if self.config.sources.hackernews.enabled:
-                hn_scraper = HackerNewsScraper(self.config.sources.hackernews, client)
-                tasks.append(self._fetch_with_progress("Hacker News", hn_scraper, since))
-
-            # RSS feeds
-            if self.config.sources.rss:
-                from .extractors import ExtractorRegistry
-                rss_scraper = RSSScraper(
-                    self.config.sources.rss,
-                    client,
-                    ExtractorRegistry(self.config.extractors),
-                )
-                tasks.append(self._fetch_with_progress("RSS Feeds", rss_scraper, since))
-
-            # Reddit
-            if self.config.sources.reddit.enabled:
-                reddit_scraper = RedditScraper(self.config.sources.reddit, client)
-                tasks.append(self._fetch_with_progress("Reddit", reddit_scraper, since))
-
-            # Telegram
-            if self.config.sources.telegram.enabled:
-                telegram_scraper = TelegramScraper(self.config.sources.telegram, client)
-                tasks.append(self._fetch_with_progress("Telegram", telegram_scraper, since))
-
-            # Twitter (Apify or Playwright mode)
-            if self.config.sources.twitter and self.config.sources.twitter.enabled:
-                tw_cfg = self.config.sources.twitter
-                if tw_cfg.mode == "playwright":
-                    twitter_scraper = TwitterPlaywrightScraper(tw_cfg)
-                else:
-                    twitter_scraper = TwitterScraper(tw_cfg, client)
-                tasks.append(self._fetch_with_progress("Twitter", twitter_scraper, since))
-
-            # OpenBB (financial news / filings via the OpenBB Platform SDK)
-            if self.config.sources.openbb and self.config.sources.openbb.enabled:
-                openbb_scraper = OpenBBScraper(self.config.sources.openbb, client)
-                tasks.append(self._fetch_with_progress("OpenBB", openbb_scraper, since))
-
-            # OSS Insight was shut down on 2026-12-04 (api.ossinsight.io returns 410 Gone).
-            # The config section is still accepted so existing configs keep loading.
-            if self.config.sources.ossinsight and self.config.sources.ossinsight.enabled:
-                self.console.print(
-                    f"[yellow]{self.icons['warning']} OSS Insight API was shut down on "
-                    "2026-12-04; skipping this source. Remove `sources.ossinsight` "
-                    "from your config to silence this warning.[/yellow]"
-                )
-
-            # GDELT 2.0 DOC API (key-less global news)
-            if self.config.sources.gdelt and self.config.sources.gdelt.enabled:
-                gdelt_scraper = GDELTScraper(self.config.sources.gdelt, client)
-                tasks.append(self._fetch_with_progress("GDELT", gdelt_scraper, since))
-
-            # Google News RSS (key-less news search)
-            if self.config.sources.google_news and self.config.sources.google_news.enabled:
-                gn_scraper = GoogleNewsScraper(self.config.sources.google_news, client)
-                tasks.append(self._fetch_with_progress("Google News", gn_scraper, since))
-
-            # Fetch all concurrently
-            outcomes = await asyncio.gather(*tasks)
-            self.last_fetch_report = FetchReport(outcomes=list(outcomes))
-
-            # Flatten successful and empty outcomes; failures remain in the report.
-            all_items: List[ContentItem] = []
-            for outcome in outcomes:
-                all_items.extend(outcome.items)
-
-            return all_items
-
-    async def _fetch_with_progress(
-        self, name: str, scraper: BaseScraper, since: datetime
-    ) -> SourceFetchOutcome:
-        """Fetch from a scraper with progress indication.
-
-        Args:
-            name: Source name for display
-            scraper: Scraper instance
-            since: Fetch items after this time
-
-        Returns:
-            SourceFetchOutcome: Named fetch result and diagnostics
-        """
-        self.console.print(f"{self.icons['fetch']} Fetching from {name}...")
-        try:
-            result = await scraper.fetch(since)
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            self.console.print(f"[red]   Failed to fetch {name}: {error}[/red]")
-            return SourceFetchOutcome(
-                source_name=name,
-                status="failure",
-                error=error,
+    async def collect_for_digest(self, since: datetime) -> tuple[FetchReport, list[ContentItem]]:
+        """Keep source diagnostics and pre-merge counts alongside the items to score."""
+        report = await self.collector.fetch(since)
+        total = report.total_fetched
+        self.console.print(f"{self.icons['fetched']} Fetched {total} items from all sources\n")
+        merged = self.merge_cross_source_duplicates(report.items)
+        if len(merged) < total:
+            self.console.print(
+                f"{self.icons['merge']} Merged {total - len(merged)} cross-source duplicates "
+                f"→ {len(merged)} unique items\n"
             )
-
-        items = result.items
-        self.console.print(f"   Found {len(items)} items from {name}")
-        for source, error in result.failures.items():
-            self.console.print(f"[yellow]   {name}/{source}: {error}[/yellow]")
-
-        # Show per-sub-source breakdown when there are multiple sub-sources
-        sub_counts: Dict[str, int] = defaultdict(int)
-        for item in items:
-            sub_counts[self._sub_source_label(item)] += 1
-        if len(sub_counts) > 1:
-            for sub, count in sorted(sub_counts.items()):
-                self.console.print(f"      {self.icons['detail']} {sub}: {count}")
-
-        return SourceFetchOutcome(
-            source_name=name,
-            status=result.status,
-            items=items,
-            error="; ".join(f"{source}: {error}" for source, error in result.failures.items()) or None,
-            failures=result.failures,
-        )
-
-    @staticmethod
-    def _sub_source_label(item: ContentItem) -> str:
-        """Return a human-readable sub-source label for an item."""
-        meta = item.metadata
-        if meta.get("subreddit"):
-            return f"r/{meta['subreddit']}"
-        if meta.get("feed_name"):
-            return meta["feed_name"]
-        if meta.get("channel"):
-            return f"@{meta['channel']}"
-        if meta.get("period") and meta.get("repo"):
-            return f"ossinsight:{meta.get('primary_language', 'all')}"
-        if meta.get("repo"):
-            return meta["repo"]
-        if meta.get("watchlist"):
-            return meta["watchlist"]
-        if meta.get("source_name"):
-            return meta["source_name"]
-        if meta.get("gn_query"):
-            return f"google_news:{meta['gn_query']}"
-        if meta.get("domain"):
-            return meta["domain"]
-        return item.author or "unknown"
+        return report, merged
 
     def merge_cross_source_duplicates(self, items: List[ContentItem]) -> List[ContentItem]:
         """Merge same-URL items using the same content policy as topic dedup."""
@@ -574,62 +176,8 @@ class HorizonOrchestrator:
         *,
         log: bool = True,
     ) -> List[ContentItem]:
-        """Merge items covering the same topic using AI semantic deduplication.
-
-        This is a stable stage helper for integrations such as MCP.
-
-        Sends all item titles, tags, and summaries to AI in a single call.
-        The highest-scored item of each duplicate group is kept as the primary.
-        Source text and community comments from duplicate items are merged into
-        the primary's source text and comments respectively.
-
-        Falls back to returning items unchanged if the AI call fails.
-        """
-        if len(items) <= 1:
-            return items
-
-        from .ai.prompting.deduplication import TOPIC_DEDUP_SYSTEM, TOPIC_DEDUP_USER
-        from .ai.utils import parse_json_response
-
-        items_text = deduplication.format_topic_items(items)
-
-        try:
-            ai_client = self.ai_client
-            response = await ai_client.complete(
-                system=TOPIC_DEDUP_SYSTEM,
-                user=TOPIC_DEDUP_USER.format(items=items_text),
-            )
-            result = parse_json_response(response)
-            if result is None:
-                if log:
-                    self.console.print("[yellow]  dedup: could not parse AI response, skipping[/yellow]")
-                return items
-
-            duplicate_groups = result.get("duplicates", [])
-        except AIProviderUnavailableError:
-            raise
-        except Exception as e:
-            if log:
-                self.console.print(f"[yellow]  dedup: AI call failed ({e}), skipping[/yellow]")
-            return items
-
-        if not duplicate_groups:
-            return items
-        return deduplication.merge_topic_groups(
-            items,
-            duplicate_groups,
-            log=self.console.print if log else None,
-        )
-
-    def _eligible_items(
-        self, items: List[ContentItem], threshold: Optional[float]
-    ) -> List[ContentItem]:
-        """Apply the same filters and ranking before and after re-analysis."""
-        return sorted(
-            (item for item in items if self.passes_profile_filter(item, threshold)),
-            key=filtering.score_of,
-            reverse=True,
-        )
+        """Merge one profile's topic duplicates into their highest-scored items."""
+        return await self.selector.merge_topic_duplicates(items, log=log)
 
     async def filter_items(
         self,
@@ -640,54 +188,10 @@ class HorizonOrchestrator:
         apply_balance: bool = True,
         log: bool = True,
     ) -> FilteringPipelineResult:
-        """Apply score thresholding, optional topic dedup, and digest balancing."""
-        threshold_items = self._eligible_items(items, threshold)
-
-        if log:
-            self.console.print(
-                f"{self.icons['filter']} Selected {len(threshold_items)} items "
-                "with profile filters\n"
-            )
-
-        deduped_items = threshold_items
-        if topic_dedup and deduped_items:
-            profile_groups: Dict[str, List[ContentItem]] = defaultdict(list)
-            for item in deduped_items:
-                profile_id = (
-                    item.processing.classification.profile
-                    if item.processing
-                    else self.profiles.default_profile
-                )
-                profile_groups[profile_id].append(item)
-            deduped_items = []
-            for profile_id, profile_items in profile_groups.items():
-                settings = self.config.processing.profile_settings.get(profile_id)
-                if settings is None or settings.topic_dedup:
-                    deduped_items.extend(
-                        await self.merge_topic_duplicates(profile_items, log=log)
-                    )
-                else:
-                    deduped_items.extend(profile_items)
-            deduped_items.sort(key=filtering.score_of, reverse=True)
-        topic_dedup_removed = len(threshold_items) - len(deduped_items)
-
-        if log and topic_dedup_removed:
-            self.console.print(
-                f"{self.icons['cleanup']} Removed {topic_dedup_removed} topic duplicates "
-                f"→ {len(deduped_items)} unique items\n"
-            )
-
-        balanced_digest = (
-            self.apply_balanced_digest(deduped_items, log=log)
-            if apply_balance
-            else BalancedDigestResult(items=deduped_items)
-        )
-        return FilteringPipelineResult(
-            items=balanced_digest.items,
-            threshold_count=len(threshold_items),
-            topic_dedup_count=len(deduped_items),
-            topic_dedup_removed=topic_dedup_removed,
-            balanced_digest=balanced_digest,
+        """Filter existing scores without fetching discussions or re-analyzing."""
+        return await self.selector.select(
+            items, threshold=threshold, topic_dedup=topic_dedup,
+            expand_discussions=False, apply_balance=apply_balance, log=log,
         )
 
     async def select_digest_items(
@@ -698,27 +202,9 @@ class HorizonOrchestrator:
         topic_dedup: bool = True,
         log: bool = True,
     ) -> FilteringPipelineResult:
-        """Select final digest items using the same stages for every entry point."""
-        initial = await self.filter_items(
-            items,
-            threshold=threshold,
-            topic_dedup=topic_dedup,
-            apply_balance=False,
-            log=log,
-        )
-        candidates = initial.items
-        await self._expand_twitter_discussion(candidates)
-
-        # Targeted re-analysis can lower a score, so reapply profile filters.
-        eligible = self._eligible_items(candidates, threshold)
-        balanced = self.apply_balanced_digest(eligible, log=log)
-        return FilteringPipelineResult(
-            items=balanced.items,
-            threshold_count=initial.threshold_count,
-            topic_dedup_count=initial.topic_dedup_count,
-            topic_dedup_removed=initial.topic_dedup_removed,
-            balanced_digest=balanced,
-            eligible_count=len(eligible),
+        """Run the full selection stage shared by the CLI and MCP."""
+        return await self.selector.select(
+            items, threshold=threshold, topic_dedup=topic_dedup, log=log,
         )
 
     def passes_profile_filter(
@@ -726,17 +212,7 @@ class HorizonOrchestrator:
         item: ContentItem,
         threshold: Optional[float] = None,
     ) -> bool:
-        if not item.processing or not item.processing.analysis:
-            return False
-        profile_id = item.processing.classification.profile
-        settings = self.config.processing.profile_settings.get(profile_id)
-        effective_threshold = threshold
-        if effective_threshold is None and settings is not None:
-            effective_threshold = settings.threshold
-        if effective_threshold is None:
-            return True
-        score = item.processing.analysis.score
-        return score is not None and score >= effective_threshold
+        return self.selector.passes_profile_filter(item, threshold)
 
     def apply_balanced_digest(
         self,
@@ -744,112 +220,8 @@ class HorizonOrchestrator:
         *,
         log: bool = True,
     ) -> BalancedDigestResult:
-        """Apply configured category quotas and the final item cap.
-
-        Categories are read from ``item.metadata["category"]``, or from the
-        resolved ``item.processing.classification.profile`` when
-        ``digest.group_by`` is ``"profile"``. If a category appears in more than
-        one configured group, the first group in config order wins.
-        """
-        digest = self.config.digest
-        result = filtering.apply_balanced_digest(
-            items,
-            digest,
-            warn=self.console.print if log and digest.category_groups else None,
-        )
-        if log and result.enabled:
-            default_group = digest.default_group
-            final_counts = result.group_counts
-            self.console.print(
-                f"{self.icons['balance']} Balanced digest selected "
-                f"{len(result.items)}/{len(items)} items"
-            )
-            for group_key, group in digest.category_groups.items():
-                label = group.name or group_key
-                self.console.print(
-                    f"      {self.icons['detail']} {label}: "
-                    f"{final_counts.get(group_key, 0)}/{group.limit}"
-                )
-            if default_group not in digest.category_groups and (
-                final_counts.get(default_group, 0)
-                or digest.default_group_limit is not None
-            ):
-                limit_label = (
-                    str(digest.default_group_limit)
-                    if digest.default_group_limit is not None
-                    else "unlimited"
-                )
-                self.console.print(
-                    f"      {self.icons['detail']} {default_group}: "
-                    f"{final_counts.get(default_group, 0)}/{limit_label}"
-                )
-            self.console.print("")
-
-        return result
-
-    async def _expand_twitter_discussion(self, items: List[ContentItem]) -> None:
-        """Second-stage: fetch reply text for important Twitter items and re-analyze.
-
-        Only runs when sources.twitter.fetch_reply_text is True.
-        Bounded by max_tweets_to_expand to control cost.
-        """
-        tw_cfg = self.config.sources.twitter
-        if not tw_cfg or not tw_cfg.enabled or not tw_cfg.fetch_reply_text:
-            return
-
-        from .models import SourceType
-
-        twitter_items = [
-            item for item in items
-            if item.source_type == SourceType.TWITTER
-        ][:tw_cfg.max_tweets_to_expand]
-
-        if not twitter_items:
-            return
-
-        self.console.print(
-            f"{self.icons['discussion']} Fetching reply text for "
-            f"{len(twitter_items)} Twitter items..."
-        )
-
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            if tw_cfg.mode == "playwright":
-                self.console.print(
-                    "   [yellow]Reply expansion not yet supported in Playwright mode.[/yellow]"
-                )
-                return
-            scraper = TwitterScraper(tw_cfg, client)
-            expanded = []
-            for item in twitter_items:
-                try:
-                    replies = await scraper.fetch_replies_for_item(item)
-                    before_count = len(item.comments)
-                    if TwitterScraper.append_discussion_content(item, replies):
-                        added_count = len(item.comments) - before_count
-                        expanded.append(item)
-                        self.console.print(
-                            f"   {self.icons['discussion']} {added_count} replies "
-                            f"added to: {item.title[:60]}"
-                        )
-                except Exception as exc:
-                    self.console.print(
-                        f"   [yellow]{self.icons['warning']} Reply fetch failed for "
-                        f"{item.id}: {exc}[/yellow]"
-                    )
-
-        if not expanded:
-            return
-
-        self.console.print(
-            f"   Re-analyzing {len(expanded)} Twitter items with reply context...\n"
-        )
-        ai_client = self.ai_client
-        analyzer = ContentAnalyzer(
-            ai_client, self.profiles, console=self.console,
-            concurrency=self.config.ai.analysis_concurrency,
-            throttle_sec=self.config.ai.throttle_sec,
-        )
-        await analyzer.analyze_batch(expanded)
+        """Apply category or profile quotas and the final item cap."""
+        return self.selector.balance(items, log=log)
 
     async def enrich_items(self, items: List[ContentItem]) -> EnrichmentBatchResult:
         """Enrich items with background knowledge (2nd AI pass).
@@ -898,14 +270,7 @@ class HorizonOrchestrator:
         """
         self.console.print(f"{self.icons['ai']} Analyzing content with AI...")
 
-        ai_client = self.ai_client
-        analyzer = ContentAnalyzer(
-            ai_client, self.profiles, console=self.console,
-            concurrency=self.config.ai.analysis_concurrency,
-            throttle_sec=self.config.ai.throttle_sec,
-        )
-
-        analyzed = await analyzer.analyze_batch(items)
+        analyzed = await self.analyzer.analyze_batch(items)
         # Zero is a valid score; only missing scores indicate failed analysis.
         if items and not any(filtering.score_of(item) >= 0 for item in analyzed):
             raise RuntimeError(

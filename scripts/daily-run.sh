@@ -8,6 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 LOG_PREFIX="[$(date '+%Y-%m-%d %H:%M:%S')]"
+RUN_TIMEOUT_SEC="${HORIZON_RUN_TIMEOUT_SEC:-3600}"
 
 retry() {
     local attempt
@@ -35,8 +36,17 @@ git merge --ff-only origin/main
 # 2. Install/update dependencies using the committed lockfile
 uv sync --locked --quiet
 
-# 3. Run Horizon
-uv run --locked horizon --hours 24
+# 3. Run Horizon with a hard upper bound via the shell's `timeout` command.
+# Python's asyncio.wait_for lets enrichment continue past a stalled web_search,
+# but cannot stop a blocked worker thread (which asyncio.run() can still wait
+# on at shutdown), so the hard run limit relies on an outer `timeout` command.
+if command -v timeout >/dev/null 2>&1; then
+    timeout --signal=TERM --kill-after=60s "${RUN_TIMEOUT_SEC}s" \
+        uv run --locked horizon --hours 24
+else
+    echo "$LOG_PREFIX WARNING: timeout command unavailable; running without an outer timeout." >&2
+    uv run --locked horizon --hours 24
+fi
 
 # 4. Deploy docs to gh-pages
 echo "$LOG_PREFIX Deploying to gh-pages..."
@@ -57,7 +67,13 @@ cp -r docs/* "$TMPDIR/"
 
 cd "$TMPDIR"
 git add -A
-git commit -m "Daily Summary: $(date '+%Y-%m-%d')" || { echo "$LOG_PREFIX Nothing to commit."; exit 0; }
+diff_status=0
+git diff --cached --quiet || diff_status=$?
+case "$diff_status" in
+    0) echo "$LOG_PREFIX Nothing to commit."; exit 0 ;;
+    1) git commit -m "Daily Summary: $(date '+%Y-%m-%d')" ;;
+    *) exit "$diff_status" ;;
+esac
 retry git push origin HEAD:gh-pages
 
 echo "$LOG_PREFIX Done."

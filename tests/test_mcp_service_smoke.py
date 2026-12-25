@@ -1,34 +1,40 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-import json
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from src.models import (
+    AIConfig,
     ClassificationResult,
+    Comment,
+    Config,
     ContentAnalysis,
     ContentItem,
     DigestConfig,
     ProcessingConfig,
     ProcessingResult,
     ProfileSettingsConfig,
+    SourcesConfig,
     SourceType,
+    TwitterConfig,
 )
 from src.ai.summarizer import DailySummarizer
 from src.ai.enricher import EnrichmentBatchResult
+from src.mcp import horizon_adapter
 from src.mcp.server import hz_get_metrics
 from src.mcp.errors import HorizonMcpError
 from src.mcp.service import HorizonPipelineService
-from src.orchestrator import (
-    BalancedDigestResult,
-    FetchReport,
-    HorizonOrchestrator,
-    SourceFetchOutcome,
-)
+from src.orchestrator import HorizonOrchestrator
+from src.processing.filtering import BalancedDigestResult
+from src.processing.selection import FilteringPipelineResult
+from src.scrapers.collector import FetchReport, SourceCollector, SourceFetchOutcome
+from src.scrapers.twitter import TwitterScraper
 from src.services.webhook import WebhookDeliveryResult, WebhookDeliveryStatus
 from src.processing import ProfileRegistry
 
@@ -60,6 +66,8 @@ def make_item(item_id: str, score: float | None = None) -> ContentItem:
         ),
     )
     return item
+
+
 def test_validate_config_smoke(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     config_path = tmp_path / "config.json"
@@ -101,14 +109,21 @@ def test_validate_config_checks_model_list_keys(tmp_path: Path, monkeypatch) -> 
     assert result["missing_env"] == ["HZ_TEST_BACKUP"]
 
 
-def test_validate_config_rejects_unknown_group_by_profile(tmp_path: Path) -> None:
+@pytest.mark.parametrize("overrides", [
+    {"sources": {"telegram": {"channels": [{"channel": "news", "profile": ["tech-news", "missing-profile"]}]}}},
+    {"processing": {"profile_settings": {"missing-profile": {"threshold": 7}}}},
+    {"digest": {"profile_order": ["missing-profile"]}},
+    {"digest": {
+        "group_by": "profile",
+        "category_groups": {"tech": {"limit": 1, "categories": ["tech-news", "missing-profile"]}},
+    }},
+])
+def test_validate_config_rejects_unknown_profile_references(tmp_path: Path, overrides) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    config = json.loads(
-        (repo_root / "data" / "config.example.json").read_text(encoding="utf-8")
-    )
-    config["digest"]["group_by"] = "profile"
-    config["digest"]["category_groups"] = {
-        "tech": {"limit": 1, "categories": ["tech-news", "missing-profile"]}
+    config = {
+        "ai": {"provider": "openai", "model": "test", "api_key_env": "TEST_API_KEY"},
+        "sources": {},
+        **overrides,
     }
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -193,50 +208,169 @@ def test_metrics_tool_smoke() -> None:
     assert result["tool"] == "hz_get_metrics"
 
 
-def test_fetch_items_uses_public_orchestrator_api(tmp_path: Path, monkeypatch) -> None:
-    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    monkeypatch.setattr(service, "_profiles", lambda ctx: PROFILES)
+@pytest.fixture
+def pipeline_config(tmp_path: Path, monkeypatch) -> dict[str, str]:
+    monkeypatch.setattr("src.mcp.service.load_environment", lambda _: None)
     config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({
+        "ai": {"provider": "openai", "model": "test", "api_key_env": "TEST_API_KEY"},
+        "sources": {},
+    }), encoding="utf-8")
+    return {
+        "horizon_path": str(Path(__file__).resolve().parents[1]),
+        "config_path": str(config_path),
+    }
 
-    monkeypatch.setattr(
-        service,
-        "_build_context",
-        lambda **kwargs: (
-            SimpleNamespace(
-                horizon_path=tmp_path,
-                config_path=config_path,
-                config=SimpleNamespace(),
-            ),
-            ["rss"],
-            [],
-        ),
-    )
-    monkeypatch.setattr("src.mcp.service.make_storage", lambda config_path: object())
 
-    class FakeOrchestrator:
-        last_fetch_report = None
+def test_disabled_github_sources_do_not_trigger_token_warning(tmp_path, pipeline_config, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    path = Path(pipeline_config["config_path"])
+    config = json.loads(path.read_text())
+    config["sources"]["github"] = [{"type": "user_events", "username": "alice", "enabled": False}]
+    path.write_text(json.dumps(config))
 
-        async def fetch_all_sources(self, since):  # type: ignore[no-untyped-def]
-            return [make_item("item-1"), make_item("item-2")]
+    service = HorizonPipelineService(runs_root=tmp_path / "runs")
+    result = asyncio.run(service.validate_config(**pipeline_config))
 
-        def merge_cross_source_duplicates(self, items):  # type: ignore[no-untyped-def]
-            return items[:1]
+    assert "github" not in result["enabled_sources"]
+    assert not any("GITHUB_TOKEN" in warning for warning in result["warnings"])
 
-    def build_orchestrator(config, storage, console, profiles):  # type: ignore[no-untyped-def]
-        assert console is service.console
-        assert profiles is PROFILES
-        return FakeOrchestrator()
 
-    monkeypatch.setattr(
-        "src.mcp.service.HorizonOrchestrator",
-        build_orchestrator,
-    )
+@pytest.mark.parametrize("stage,code", [
+    ("unknown", "HZ_INVALID_STAGE"),
+    ("", "HZ_INVALID_STAGE"),
+    ("raw", "HZ_STAGE_NOT_FOUND"),
+])
+def test_stage_errors_match_across_read_and_pipeline_tools(tmp_path, pipeline_config, stage, code):
+    service = HorizonPipelineService(runs_root=tmp_path / "runs")
+    run_id = service.run_store.create_run()
+    with pytest.raises(HorizonMcpError) as read_error:
+        service.get_run_stage(run_id, stage)
+    assert read_error.value.code == code
 
-    result = asyncio.run(service.fetch_items(hours=6))
+    for tool in (service.score_items, service.filter_items, service.enrich_items, service.generate_summary):
+        with pytest.raises(HorizonMcpError) as exc:
+            asyncio.run(tool(run_id, source_stage=stage, **pipeline_config))
+        assert exc.value.code == code
+        assert exc.value.details == read_error.value.details
 
-    assert result["fetched"] == 1
-    assert result["raw_before_merge"] == 2
-    assert service.run_store.load_items(result["run_id"], "raw")[0]["id"] == "item-1"
+
+def test_pipeline_counts_before_merging_but_scores_only_unique_items(
+    tmp_path, monkeypatch, pipeline_config
+) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
+    story = make_item("item-1", score=9)
+    duplicate = story.model_copy(update={"id": "item-2", "source_type": SourceType.HACKERNEWS})
+    report = FetchReport([
+        SourceFetchOutcome("RSS Feeds", "success", [story]),
+        SourceFetchOutcome("Hacker News", "success", [duplicate]),
+        SourceFetchOutcome("GitHub", "failure", error="down"),
+    ])
+    monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=report))
+    monkeypatch.setattr(HorizonOrchestrator, "analyze_items", AsyncMock(side_effect=lambda items: items))
+
+    result = asyncio.run(service.run_pipeline(**pipeline_config, enrich=False, languages=["en", "zh"]))
+
+    run_id = result["run_id"]
+    fetch = result["fetch"]
+    assert fetch["fetch_status"] == "partial_failure"
+    assert fetch["raw_before_merge"] == fetch["fetch_report"]["item_count"] == 2
+    assert fetch["fetched"] == result["score"]["scored"] == 1
+    assert Path(fetch["artifact"]) == service.run_store.run_dir(run_id) / "raw_items.json"
+    assert [item["id"] for item in service.run_store.load_items(run_id, "raw")] == ["item-1"]
+    assert [summary["total_fetched"] for summary in result["summaries"]] == [2, 2]
+
+    resumed = asyncio.run(service.generate_summary(run_id, **pipeline_config))
+    assert resumed["total_fetched"] == 2
+
+
+def test_pipeline_reuses_setup_only_within_one_run(tmp_path, monkeypatch, pipeline_config) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
+    config_path = Path(pipeline_config["config_path"])
+    config = json.loads(config_path.read_text())
+    config["ai"]["languages"] = ["en", "zh"]
+    config_path.write_text(json.dumps(config))
+    load = Mock(wraps=horizon_adapter.load_config)
+    build = Mock(wraps=HorizonOrchestrator)
+    profiles = Mock(wraps=ProfileRegistry.from_config)
+    read_stage = Mock(wraps=service.run_store.load_items)
+    monkeypatch.setattr(service.run_store, "load_items", read_stage)
+    monkeypatch.setattr("src.mcp.service.load_config", load)
+    monkeypatch.setattr("src.mcp.service.HorizonOrchestrator", build)
+    monkeypatch.setattr(ProfileRegistry, "from_config", profiles)
+
+    async def fetch(collector, since):
+        # A config edit during collection should only take effect on the next call.
+        config["ai"]["languages"] = ["zh"]
+        config["processing"] = {"profile_settings": {"tech-news": {"threshold": 10}}}
+        config_path.write_text(json.dumps(config))
+        return FetchReport([SourceFetchOutcome("RSS Feeds", "success", [make_item("story", score=9)])])
+
+    monkeypatch.setattr(SourceCollector, "fetch", fetch)
+    monkeypatch.setattr(HorizonOrchestrator, "analyze_items", AsyncMock(side_effect=lambda items: items))
+    batch = EnrichmentBatchResult(succeeded_ids=["story"])
+    monkeypatch.setattr(HorizonOrchestrator, "enrich_items", AsyncMock(return_value=batch))
+
+    result = asyncio.run(service.run_pipeline(**pipeline_config, save_to_horizon_data=True))
+
+    assert (load.call_count, build.call_count, profiles.call_count) == (1, 1, 1)
+    read_stage.assert_not_called()
+    assert result["filter"]["kept"] == 1
+    assert [s["language"] for s in result["summaries"]] == ["en", "zh"]
+    assert all(Path(s["published_path"]).is_file() for s in result["summaries"])
+    run_id = result["run_id"]
+    assert service.run_store.latest_stage(run_id) == "enriched"
+
+    rerun = asyncio.run(service.filter_items(run_id, **pipeline_config))
+    read_stage.assert_called_once_with(run_id, "scored")
+    assert rerun["kept"] == 0
+    assert (load.call_count, build.call_count, profiles.call_count) == (2, 2, 2)
+    assert service.run_store.latest_stage(run_id) == "filtered"
+
+
+@pytest.mark.parametrize("outcomes", [
+    [],
+    [SourceFetchOutcome("RSS Feeds", "empty")],
+    [SourceFetchOutcome("RSS Feeds", "empty"), SourceFetchOutcome("GitHub", "failure", error="down")],
+])
+def test_pipeline_stops_normally_without_new_content(
+    tmp_path, monkeypatch, pipeline_config, outcomes
+) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
+    report = FetchReport(outcomes)
+    monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=report))
+    monkeypatch.setattr(HorizonOrchestrator, "analyze_items", AsyncMock(side_effect=AssertionError()))
+
+    result = asyncio.run(service.run_pipeline(**pipeline_config, save_to_horizon_data=True))
+
+    assert result["fetch"]["fetch_status"] == report.status
+    assert result["fetch"]["fetched"] == 0
+    assert result["score"] is result["filter"] is result["enrich"] is None
+    assert result["summaries"] == []
+    assert service.run_store.latest_stage(result["run_id"]) == "raw"
+    assert not list((tmp_path / "summaries").glob("*.md"))
+
+
+def test_pipeline_distinguishes_failed_sources_from_an_empty_fetch(
+    tmp_path, monkeypatch, pipeline_config
+) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
+    report = FetchReport([SourceFetchOutcome("RSS Feeds", "failure", error="unavailable")])
+    monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=report))
+
+    with pytest.raises(HorizonMcpError) as exc:
+        asyncio.run(service.run_pipeline(**pipeline_config))
+
+    assert exc.value.code == "HZ_FETCH_FAILED"
+    run_id = exc.value.details["run_id"]
+    assert exc.value.details["fetch_report"] == report.to_dict()
+    assert service.run_store.load_meta(run_id)["fetch_report"] == report.to_dict()
+    assert service.run_store.latest_stage(run_id) == "raw"
+    fetch = asyncio.run(service.fetch_items(**pipeline_config))
+    assert fetch["fetch_status"] == "failure"
+    assert fetch["fetch_report"] == report.to_dict()
+    with pytest.raises(HorizonMcpError, match="HZ_EMPTY_INPUT"):
+        asyncio.run(service.score_items(fetch["run_id"], **pipeline_config))
 
 
 def test_fetch_items_reports_run_id_collision_without_replacing_existing_run(
@@ -260,47 +394,16 @@ def test_fetch_items_reports_run_id_collision_without_replacing_existing_run(
 
 
 def test_fetch_items_includes_fetch_report_in_response_and_metadata(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, pipeline_config
 ) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    monkeypatch.setattr(service, "_profiles", lambda ctx: PROFILES)
-    config_path = tmp_path / "config.json"
+    report = FetchReport([
+        SourceFetchOutcome("RSS Feeds", "success", [make_item("item-1")]),
+        SourceFetchOutcome("GitHub", "failure", error="RuntimeError: down"),
+    ])
+    monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=report))
 
-    monkeypatch.setattr(
-        service,
-        "_build_context",
-        lambda **kwargs: (
-            SimpleNamespace(
-                horizon_path=tmp_path,
-                config_path=config_path,
-                config=SimpleNamespace(),
-            ),
-            ["rss", "github"],
-            [],
-        ),
-    )
-    monkeypatch.setattr("src.mcp.service.make_storage", lambda config_path: object())
-
-    class FakeOrchestrator:
-        last_fetch_report = FetchReport(
-            [
-                SourceFetchOutcome("RSS Feeds", "success", [make_item("item-1")]),
-                SourceFetchOutcome("GitHub", "failure", error="RuntimeError: down"),
-            ]
-        )
-
-        async def fetch_all_sources(self, since):  # type: ignore[no-untyped-def]
-            return [make_item("item-1")]
-
-        def merge_cross_source_duplicates(self, items):  # type: ignore[no-untyped-def]
-            return items
-
-    monkeypatch.setattr(
-        "src.mcp.service.HorizonOrchestrator",
-        lambda config, storage, console, profiles: FakeOrchestrator(),
-    )
-
-    result = asyncio.run(service.fetch_items(hours=6))
+    result = asyncio.run(service.fetch_items(hours=6, **pipeline_config))
 
     assert result["fetch_status"] == "partial_failure"
     assert result["fetch_report"]["failed"] == 1
@@ -311,7 +414,6 @@ def test_fetch_items_includes_fetch_report_in_response_and_metadata(
 
 def test_filter_items_uses_public_filtering_pipeline_api(tmp_path: Path, monkeypatch) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    monkeypatch.setattr(service, "_profiles", lambda ctx: PROFILES)
     service.run_store.create_run("run-topic-dedup")
 
     monkeypatch.setattr(
@@ -319,31 +421,22 @@ def test_filter_items_uses_public_filtering_pipeline_api(tmp_path: Path, monkeyp
         "_load_stage_items",
         lambda **kwargs: (
             [make_item("item-1", score=9.0), make_item("item-2", score=8.0)],
-            SimpleNamespace(
-                config_path=tmp_path / "config.json",
-                config=SimpleNamespace(ai=SimpleNamespace(provider="openai"), digest=SimpleNamespace()),
-            ),
+            SimpleNamespace(config=SimpleNamespace(ai=SimpleNamespace(provider="openai"))),
         ),
     )
-    monkeypatch.setattr("src.mcp.service.make_storage", lambda config_path: object())
 
     class FakeOrchestrator:
         async def select_digest_items(self, items, **kwargs):  # type: ignore[no-untyped-def]
             assert kwargs == {"threshold": None, "topic_dedup": True, "log": False}
             kept = items[:1]
-            return SimpleNamespace(
-                items=kept,
-                    threshold_count=2,
-                    topic_dedup_count=1,
-                    topic_dedup_removed=1,
-                    eligible_count=None,
-                    balanced_digest=BalancedDigestResult(items=kept),
+            return FilteringPipelineResult(
+                threshold_count=2,
+                topic_dedup_count=1,
+                eligible_count=1,
+                balanced_digest=BalancedDigestResult(items=kept),
             )
 
-    monkeypatch.setattr(
-        "src.mcp.service.HorizonOrchestrator",
-        lambda config, storage, console, profiles: FakeOrchestrator(),
-    )
+    monkeypatch.setattr(service, "_orchestrator", lambda ctx: FakeOrchestrator())
 
     result = asyncio.run(service.filter_items(run_id="run-topic-dedup", topic_dedup=True))
 
@@ -354,47 +447,32 @@ def test_filter_items_uses_public_filtering_pipeline_api(tmp_path: Path, monkeyp
 
 def test_filter_items_applies_balanced_digest(tmp_path: Path, monkeypatch) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    monkeypatch.setattr(service, "_profiles", lambda ctx: PROFILES)
     service.run_store.create_run("run-balanced")
-    filtering = SimpleNamespace(
-        max_items=1,
-        category_groups={},
-    )
-
     monkeypatch.setattr(
         service,
         "_load_stage_items",
         lambda **kwargs: (
             [make_item("item-1", score=9.0), make_item("item-2", score=8.0)],
-            SimpleNamespace(
-                config_path=tmp_path / "config.json",
-                config=SimpleNamespace(digest=filtering),
-            ),
+            SimpleNamespace(),
         ),
     )
-    monkeypatch.setattr("src.mcp.service.make_storage", lambda config_path: object())
 
     class FakeOrchestrator:
         async def select_digest_items(self, items, **kwargs):  # type: ignore[no-untyped-def]
             assert kwargs == {"threshold": None, "topic_dedup": False, "log": False}
             kept = items[:1]
-            return SimpleNamespace(
-                items=kept,
-                    threshold_count=2,
-                    topic_dedup_count=2,
-                    topic_dedup_removed=0,
-                    eligible_count=None,
-                    balanced_digest=BalancedDigestResult(
+            return FilteringPipelineResult(
+                threshold_count=2,
+                topic_dedup_count=2,
+                eligible_count=2,
+                balanced_digest=BalancedDigestResult(
                     items=kept,
                     enabled=True,
                     group_counts={"other": 1},
                 ),
             )
 
-    monkeypatch.setattr(
-        "src.mcp.service.HorizonOrchestrator",
-        lambda config, storage, console, profiles: FakeOrchestrator(),
-    )
+    monkeypatch.setattr(service, "_orchestrator", lambda ctx: FakeOrchestrator())
 
     result = asyncio.run(
         service.filter_items(run_id="run-balanced", topic_dedup=False)
@@ -408,18 +486,16 @@ def test_filter_items_applies_balanced_digest(tmp_path: Path, monkeypatch) -> No
 
 def test_filter_items_matches_native_filtering_pipeline(tmp_path: Path, monkeypatch) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    monkeypatch.setattr(service, "_profiles", lambda ctx: PROFILES)
     service.run_store.create_run("run-parity")
-    filtering = DigestConfig(max_items=1)
-    config = SimpleNamespace(
-        ai=SimpleNamespace(provider="openai"),
-        digest=filtering,
+    config = Config(
+        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY"),
+        digest=DigestConfig(max_items=1),
         processing=ProcessingConfig(
             profile_settings={
                 "tech-news": ProfileSettingsConfig(threshold=7.0)
             }
         ),
-        sources=SimpleNamespace(twitter=None),
+        sources=SourcesConfig(),
     )
     items = [
         make_item("mid", score=8.0),
@@ -428,21 +504,13 @@ def test_filter_items_matches_native_filtering_pipeline(tmp_path: Path, monkeypa
         make_item("second", score=9.0),
     ]
 
-    def make_filtering_orchestrator() -> HorizonOrchestrator:
-        orchestrator = HorizonOrchestrator.__new__(HorizonOrchestrator)
-        orchestrator.config = config
-        orchestrator.profiles = PROFILES
-
-        async def merge_topic_duplicates(input_items, *, log=True):  # type: ignore[no-untyped-def]
-            assert log is False
-            return input_items[::2]
-
-        orchestrator.merge_topic_duplicates = merge_topic_duplicates  # type: ignore[method-assign]
-        return orchestrator
-
+    client = AsyncMock()
+    client.complete.return_value = '{"duplicates": [[0, 1]]}'
+    monkeypatch.setattr("src.orchestrator.create_ai_client", lambda config: client)
+    orchestrator = HorizonOrchestrator(config, SimpleNamespace(), profiles=PROFILES)
     native_result = asyncio.run(
-        make_filtering_orchestrator().select_digest_items(
-            items, topic_dedup=True, log=False
+        orchestrator.select_digest_items(
+            [item.model_copy(deep=True) for item in items], topic_dedup=True, log=False
         )
     )
     monkeypatch.setattr(
@@ -451,16 +519,13 @@ def test_filter_items_matches_native_filtering_pipeline(tmp_path: Path, monkeypa
         lambda **kwargs: (
             items,
             SimpleNamespace(
+                horizon_path=Path(__file__).resolve().parents[1],
                 config_path=tmp_path / "config.json",
                 config=config,
             ),
         ),
     )
     monkeypatch.setattr("src.mcp.service.make_storage", lambda config_path: object())
-    monkeypatch.setattr(
-        "src.mcp.service.HorizonOrchestrator",
-        lambda loaded_config, storage, console, profiles: make_filtering_orchestrator(),
-    )
 
     mcp_result = asyncio.run(service.filter_items(run_id="run-parity"))
 
@@ -480,146 +545,147 @@ def test_filter_items_matches_native_filtering_pipeline(tmp_path: Path, monkeypa
     ] == [item.id for item in native_result.items]
 
 
-def test_generate_summary_persists_informative_empty_summary(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_filter_items_counts_reanalysis_before_quotas(tmp_path, monkeypatch) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    profile_order = ["tech-news", "tech-blog", "finance-news"]
-    received_orders = []
-
-    class RecordingSummarizer(DailySummarizer):
-        def __init__(self, *, profile_names=None, profile_order=None):  # type: ignore[no-untyped-def]
-            received_orders.append(profile_order)
-            super().__init__(
-                profile_names=profile_names,
-                profile_order=profile_order,
-            )
-
-    monkeypatch.setattr(service, "_profiles", lambda ctx: PROFILES)
-    monkeypatch.setattr("src.mcp.service.DailySummarizer", RecordingSummarizer)
-    service.run_store.create_run("run-empty")
-    service.run_store.save_items("run-empty", "raw", [])
-    service.run_store.save_items("run-empty", "filtered", [])
-
-    monkeypatch.setattr(
-        service,
-        "_build_context",
-        lambda **kwargs: (
-            SimpleNamespace(
-                config=SimpleNamespace(
-                    digest=SimpleNamespace(profile_order=profile_order)
-                ),
-            ),
-            [],
-            [],
-        ),
+    run_id = service.run_store.create_run("run-reanalysis")
+    config = Config(
+        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY"),
+        sources=SourcesConfig(twitter=TwitterConfig(fetch_reply_text=True)),
+        digest=DigestConfig(max_items=1),
+        processing=ProcessingConfig(profile_settings={"tech-news": ProfileSettingsConfig(threshold=7)}),
     )
+    tweet = make_item("tweet", score=10)
+    tweet.source_type = SourceType.TWITTER
+    items = [tweet, make_item("kept", score=9), make_item("over-quota", score=8)]
+    orchestrator = HorizonOrchestrator(config, SimpleNamespace(), profiles=PROFILES)
+    orchestrator.ai_client = AsyncMock()
+    orchestrator.ai_client.complete.return_value = '{"score": 7.5, "reason": "reply", "summary": "updated"}'
+    monkeypatch.setattr(TwitterScraper, "fetch_replies_for_item", AsyncMock(return_value=[Comment(text="reply")]))
+    monkeypatch.setattr(service, "_load_stage_items", lambda **kwargs: (items, config))
+    monkeypatch.setattr(service, "_orchestrator", lambda ctx: orchestrator)
+
+    result = asyncio.run(service.filter_items(run_id=run_id, threshold=8, topic_dedup=False))
+
+    orchestrator.ai_client.complete.assert_awaited_once()
+    assert tweet.processing.analysis.score == 7.5
+    assert result["removed_by_topic_dedup"] == 0
+    assert result["removed_after_reanalysis"] == result["meta"]["reanalysis_filtered_count"] == 1
+    assert result["removed_by_balanced_digest"] == result["meta"]["balanced_digest_removed"] == 1
+    assert [item["id"] for item in service.run_store.load_items(run_id, "filtered")] == ["kept"]
+
+
+def test_generate_summary_persists_informative_empty_summary(tmp_path: Path) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
+    service.run_store.create_run("run-empty")
+    service.run_store.save_items("run-empty", "raw", [make_item("low").model_dump(mode="json")])
+    service.run_store.save_items("run-empty", "filtered", [])
 
     result = asyncio.run(
         service.generate_summary(
-            run_id="run-empty", language="en", source_stage="filtered"
+            run_id="run-empty", language="en",
+            horizon_path=str(Path(__file__).resolve().parents[1]),
+            config_path="data/config.example.json",
         )
     )
 
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     expected = asyncio.run(
-        DailySummarizer().generate_summary([], date_str, 0, language="en")
+        DailySummarizer().generate_summary([], date_str, 1, language="en")
     )
     persisted = Path(result["summary_path"]).read_text(encoding="utf-8")
 
+    assert result["source_stage"] == "filtered"
     assert result["items_used"] == 0
-    assert received_orders == [profile_order]
     assert persisted == expected
     assert result["preview"] == expected[:1200]
 
 
+def test_generate_summary_requires_a_saved_stage(tmp_path: Path) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
+    run_id = service.run_store.create_run()
+
+    with pytest.raises(HorizonMcpError) as exc:
+        asyncio.run(service.generate_summary(run_id))
+
+    assert exc.value.code == "HZ_STAGE_NOT_FOUND"
+
+
+@pytest.mark.parametrize("order,expected", [
+    ([], ["Technology Blog", "Financial News", "Technology News"]),
+    (["tech-news"], ["Technology News", "Financial News", "Technology Blog"]),
+])
+def test_summary_profile_order_matches_publisher(tmp_path, order, expected) -> None:
+    service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
+    run_id = service.run_store.create_run()
+    config = Config(
+        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY"),
+        sources=SourcesConfig(),
+        digest=DigestConfig(profile_order=order),
+    )
+    path = tmp_path / "config.json"
+    path.write_text(config.model_dump_json(), encoding="utf-8")
+    items = [make_item(profile, 8) for profile in ("tech-blog", "finance-news", "tech-news")]
+    for item in items:
+        item.processing.classification.profile = item.id
+    service.run_store.save_items(run_id, "filtered", [item.model_dump(mode="json") for item in items])
+
+    result = asyncio.run(service.generate_summary(
+        run_id, language="en", horizon_path=str(Path(__file__).resolve().parents[1]), config_path=str(path)
+    ))
+    markdown = Path(result["summary_path"]).read_text(encoding="utf-8")
+    publisher = HorizonOrchestrator(config, SimpleNamespace(), profiles=PROFILES).publisher
+    groups = publisher.summarizer.build_view(items, "en").groups
+
+    assert [group.name for group in groups] == expected
+    assert [line[3:] for line in markdown.splitlines() if line.startswith("## ")] == expected
+    assert config.digest.profile_order == order
+
+
 def test_run_pipeline_skips_enrichment_when_filter_is_empty(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, pipeline_config
 ) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    calls: list[tuple[str, str]] = []
+    report = FetchReport([SourceFetchOutcome("RSS Feeds", "success", [make_item("low", score=1)])])
+    monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=report))
+    monkeypatch.setattr(HorizonOrchestrator, "analyze_items", AsyncMock(side_effect=lambda items: items))
+    monkeypatch.setattr(HorizonOrchestrator, "enrich_items", AsyncMock(side_effect=AssertionError()))
 
-    async def fetch_items(**kwargs):  # type: ignore[no-untyped-def]
-        return {"run_id": "run-empty"}
+    result = asyncio.run(service.run_pipeline(**pipeline_config, threshold=7, languages=["en", "zh"]))
 
-    async def score_items(**kwargs):  # type: ignore[no-untyped-def]
-        return {"scored": 1}
-
-    async def filter_items(**kwargs):  # type: ignore[no-untyped-def]
-        return {"kept": 0}
-
-    async def enrich_items(**kwargs):  # type: ignore[no-untyped-def]
-        raise AssertionError("enrichment must be skipped for empty filtered input")
-
-    async def generate_summary(**kwargs):  # type: ignore[no-untyped-def]
-        calls.append((kwargs["language"], kwargs["source_stage"]))
-        return {"items_used": 0, "preview": ""}
-
-    monkeypatch.setattr(service, "fetch_items", fetch_items)
-    monkeypatch.setattr(service, "score_items", score_items)
-    monkeypatch.setattr(service, "filter_items", filter_items)
-    monkeypatch.setattr(service, "enrich_items", enrich_items)
-    monkeypatch.setattr(service, "generate_summary", generate_summary)
-    monkeypatch.setattr(
-        service,
-        "_build_context",
-        lambda **kwargs: (
-            SimpleNamespace(config=SimpleNamespace(ai=SimpleNamespace(languages=["en", "zh"]))),
-            [],
-            [],
-        ),
-    )
-    monkeypatch.setattr(service.run_store, "load_meta", lambda run_id: {})
-
-    result = asyncio.run(service.run_pipeline(enrich=True))
-
+    assert result["filter"]["kept"] == 0
     assert result["enrich"] is None
-    assert calls == [("en", "filtered"), ("zh", "filtered")]
-    assert [summary["preview"] for summary in result["summaries"]] == ["", ""]
+    assert [summary["language"] for summary in result["summaries"]] == ["en", "zh"]
+    for summary in result["summaries"]:
+        assert summary["source_stage"] == "filtered"
+        assert summary["items_used"] == 0
+        assert summary["total_fetched"] == 1
+        assert Path(summary["summary_path"]).is_file()
 
 
-def test_run_pipeline_uses_filtered_stage_when_all_enrichment_fails(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("batch,stage", [
+    (EnrichmentBatchResult(succeeded_ids=["story"]), "enriched"),
+    (EnrichmentBatchResult(failures={"story": "failed"}), "filtered"),
+])
+def test_run_pipeline_summarizes_last_completed_stage(
+    tmp_path: Path, monkeypatch, pipeline_config, batch, stage
 ) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
-    calls: list[str] = []
+    report = FetchReport([SourceFetchOutcome("RSS Feeds", "success", [make_item("story", score=9)])])
+    monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=report))
+    monkeypatch.setattr(HorizonOrchestrator, "analyze_items", AsyncMock(side_effect=lambda items: items))
 
-    async def fetch_items(**kwargs):  # type: ignore[no-untyped-def]
-        return {"run_id": "run-failed-enrichment"}
+    async def enrich(orchestrator, items):
+        items[0].title = "Enriched title"
+        return batch
 
-    async def score_items(**kwargs):  # type: ignore[no-untyped-def]
-        return {"scored": 1}
+    monkeypatch.setattr(HorizonOrchestrator, "enrich_items", enrich)
 
-    async def filter_items(**kwargs):  # type: ignore[no-untyped-def]
-        return {"kept": 1}
+    result = asyncio.run(service.run_pipeline(**pipeline_config))
 
-    async def enrich_items(**kwargs):  # type: ignore[no-untyped-def]
-        return {"status": "failure", "enriched": 0, "failed": 1}
-
-    async def generate_summary(**kwargs):  # type: ignore[no-untyped-def]
-        calls.append(kwargs["source_stage"])
-        return {"items_used": 1, "preview": "analysis-only"}
-
-    monkeypatch.setattr(service, "fetch_items", fetch_items)
-    monkeypatch.setattr(service, "score_items", score_items)
-    monkeypatch.setattr(service, "filter_items", filter_items)
-    monkeypatch.setattr(service, "enrich_items", enrich_items)
-    monkeypatch.setattr(service, "generate_summary", generate_summary)
-    monkeypatch.setattr(
-        service,
-        "_build_context",
-        lambda **kwargs: (
-            SimpleNamespace(config=SimpleNamespace(ai=SimpleNamespace(languages=["zh"]))),
-            [],
-            [],
-        ),
-    )
-    monkeypatch.setattr(service.run_store, "load_meta", lambda run_id: {})
-
-    result = asyncio.run(service.run_pipeline())
-
-    assert calls == ["filtered"]
-    assert result["enrich"]["status"] == "failure"
+    assert [summary["source_stage"] for summary in result["summaries"]] == [stage]
+    assert result["enrich"]["status"] == batch.status
+    assert ("Enriched title" in result["summaries"][0]["preview"]) == (stage == "enriched")
+    assert service.run_store.load_items(result["run_id"], "filtered")[0]["title"] == "Item story"
 
 
 def test_enrich_items_propagates_batch_failure(tmp_path: Path, monkeypatch) -> None:

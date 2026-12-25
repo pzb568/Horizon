@@ -1,6 +1,7 @@
 """Unit tests for daily summary rendering."""
 
 import asyncio
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -481,6 +482,73 @@ def test_generate_summary_escapes_untrusted_text_in_all_output_contexts():
     assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in result
 
 
+def test_tags_show_literally_inside_their_code_spans():
+    summarizer = DailySummarizer()
+    item = _make_item(1)
+    item.processing.analysis.tags = [
+        "C#", "AI_agents", "[]", "[ ] `", "F#\n(beta)", "Vec<T>", "a`[x](https://evil.example)", "ends\\", "last",
+        "R&amp;D", "AI\\_tools", "&lt;b&gt;", "&#96;x",
+    ]
+
+    result = _run_async(summarizer.generate_summary([item], "2026-04-25", 1))
+
+    tags_line = next(line for line in result.splitlines() if "#AI" in line)
+    assert tags_line.endswith(
+        ": `#C#`, `#AI_agents`, `#F# (beta)`, `#Vec‹T›`, `#ax(https://evil.example)`, `#ends\\`, `#last`, "
+        "`#R&D`, `#AI_tools`, `#‹b›`, `#x`"
+    )
+
+
+def test_email_shows_the_same_tags_as_the_markdown():
+    from src.services.email import _prepare_email_markdown, _render_email_markdown
+
+    item = _make_item(1)
+    item.processing.analysis.tags = ["R&amp;D", "a\\*b", "C#", "ends\\", "AT&T"]
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+    tags_line = next(line for line in result.splitlines() if "#C#" in line)
+
+    soup = BeautifulSoup(_render_email_markdown(_prepare_email_markdown(tags_line)), "html.parser")
+
+    assert [code.get_text() for code in soup.find_all("code")] == ["#R&D", "#a*b", "#C#", "#ends\\", "#AT&T"]
+    assert tags_line.endswith("`#R&D`, `#a*b`, `#C#`, `#ends\\`, `#AT&T`")
+
+
+@pytest.mark.parametrize("tag", [
+    "R&amp;amp;D", "a\\\\*b", "&#92;*", "a\\\\|b", "&amp;lt;b&amp;gt;", "&amp;#96;x", "&[amp;", "&amp", "x\\\\\\`y",
+])
+def test_email_reads_a_doubly_encoded_tag_like_the_markdown(tag):
+    from src.services.email import _prepare_email_markdown, _render_email_markdown
+
+    item = _make_item(1)
+    item.processing.analysis.tags = [tag, "end"]
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+    tags_line = next(line for line in result.splitlines() if "#end" in line)
+
+    soup = BeautifulSoup(_render_email_markdown(_prepare_email_markdown(tags_line)), "html.parser")
+
+    assert [code.get_text() for code in soup.find_all("code")] == re.findall(r"`([^`]*)`", tags_line)
+
+
+def test_tags_carry_no_invisible_controls():
+    item = _make_item(1)
+    item.processing.analysis.tags = [
+        "&#8238;spoof", "a&#8207;b\u2069", "bel\x07l", "F#\n(beta)", "zero\u200bwidth", "&#65279;", "می\u200cشود",
+    ]
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+
+    assert "**Tags**: `#spoof`, `#ab`, `#bell`, `#F# (beta)`, `#zerowidth`, `#می\u200cشود`" in result
+
+
+def test_tags_line_is_omitted_when_no_tag_survives():
+    item = _make_item(1)
+    item.processing.analysis.tags = ["[]", "[ ] `", "  "]
+
+    result = _run_async(DailySummarizer().generate_summary([item], "2026-04-25", 1))
+
+    assert "**Tags**" not in result
+
+
 def test_generate_summary_rejects_unsafe_urls_and_quote_injection():
     summarizer = DailySummarizer()
     item = _make_item(1)
@@ -538,3 +606,39 @@ def test_escape_markdown_keeps_line_start_markers_literal(text):
     soup = BeautifulSoup(rendered, "html.parser")
     assert soup.find(["ol", "ul"]) is None
     assert soup.get_text() == text.lstrip()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "OpenAI's \"open\" model isn't small",
+        "R&D <b>isn't</b> free",
+        "Type &#x27; or &quot; in HTML",
+        "\"><img src=x onerror='alert(1)'>",
+    ],
+)
+def test_escape_markdown_keeps_quotes_plain_and_html_literal(text):
+    escaped = _escape_markdown(text)
+
+    assert escaped.count("'") == text.count("'")
+    assert escaped.count('"') == text.count('"')
+    soup = BeautifulSoup(markdown.markdown(escaped), "html.parser")
+    assert soup.find(["b", "img"]) is None
+    assert soup.get_text() == text
+
+
+def test_digest_and_webhook_messages_show_plain_quotes():
+    item = _make_item(1)
+    artifact = item.processing.artifacts["en"]
+    artifact.title = "OpenAI's \"R&D\" model"
+    artifact.blocks[0].content = "It isn't small."
+    summarizer = DailySummarizer()
+
+    digest = _run_async(summarizer.generate_summary([item], "2026-04-25", 1))
+    overview = summarizer.generate_webhook_overview([item], "2026-04-25", 1)
+    detail = summarizer.generate_webhook_item(item, language="en", index=1, total=1)
+
+    for output in (digest, overview, detail):
+        assert "[OpenAI's \"R&amp;D\" model](" in output
+    for output in (digest, detail):
+        assert "It isn't small." in output

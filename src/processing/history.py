@@ -12,6 +12,8 @@ import re
 from typing import Any
 from urllib.parse import urldefrag
 
+from ..common.links import encode_digest_url
+
 logger = logging.getLogger(__name__)
 
 _FILENAME = re.compile(r"^horizon-(\d{4}-\d{2}-\d{2})(?:-.*)?\.md$")
@@ -42,7 +44,8 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _url_key(url: str) -> str:
-    return urldefrag(url)[0].rstrip("/")
+    # Digest links are percent-encoded by the renderer; item URLs may not be.
+    return encode_digest_url(urldefrag(url)[0]).rstrip("/")
 
 
 @dataclass(frozen=True)
@@ -121,6 +124,15 @@ class HistorySearchTool:
         self._entries: list[HistoryEntry] | None = None
         self._load_lock = asyncio.Lock()
 
+    @staticmethod
+    def validate_arguments(arguments: dict[str, Any]) -> None:
+        query = arguments.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("history_search requires a non-empty query")
+        days = arguments.get("days", 90)
+        if type(days) is not int or not 1 <= days <= 365:
+            raise ValueError("history_search days must be an integer from 1 to 365")
+
     async def execute(
         self,
         arguments: dict[str, Any],
@@ -128,12 +140,9 @@ class HistorySearchTool:
         before: date | None = None,
         exclude_url: str = "",
     ) -> list[dict[str, str]]:
-        query = arguments.get("query")
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("history_search requires a non-empty query")
+        self.validate_arguments(arguments)
+        query = arguments["query"]
         days = arguments.get("days", 90)
-        if type(days) is not int or not 1 <= days <= 365:
-            raise ValueError("history_search days must be an integer from 1 to 365")
         if self.summaries_dir is None:
             return []
 

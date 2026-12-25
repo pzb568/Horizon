@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from .._file_utils import _atomic_write_text
+from ..common.files import atomic_write_text
 from ..models import Config
 
 
@@ -52,6 +52,31 @@ def _expand_env_vars(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(_expand_env_vars(v) for v in value)
     return value
+
+
+def _restore_env_refs(new: Any, loaded: Any, raw: Any) -> Any:
+    """Put the file's ``${VAR}`` references back where the value did not change.
+
+    ``loaded`` is what the file's ``raw`` values expanded to.
+    """
+    if isinstance(new, dict) and isinstance(loaded, dict) and isinstance(raw, dict):
+        return {k: _restore_env_refs(v, loaded.get(k), raw.get(k)) for k, v in new.items()}
+    if isinstance(new, list) and isinstance(loaded, list) and isinstance(raw, list):
+        return [_restore_list_item(v, loaded, raw) for v in new]
+    if new == loaded and isinstance(raw, str) and _ENV_VAR_PATTERN.search(raw):
+        return raw
+    return new
+
+
+def _restore_list_item(item: Any, loaded: list, raw: list) -> Any:
+    """Restore references in a list item, which may have moved or been edited."""
+    for old, old_raw in zip(loaded, raw):
+        if old == item:
+            return _restore_env_refs(item, old, old_raw)
+    # An edited item equals no old one, so compare its fields with each of them.
+    for old, old_raw in zip(loaded, raw):
+        item = _restore_env_refs(item, old, old_raw)
+    return item
 
 
 class ConfigError(ValueError):
@@ -102,22 +127,33 @@ class StorageManager:
     def save_config(self, config: Config, backup: bool = True) -> Path:
         """Save configuration to config.json, optionally backing up the existing file.
 
+        ``${VAR}`` references in the existing file are kept, so that saving a
+        loaded config does not write the expanded secrets into it.
+
         Args:
             config: The Config object to save.
             backup: If True and config.json exists, copy it to config.json.bak first.
 
         Returns:
             Path to the saved config file.
+
+        Raises:
+            ConfigError: If the existing file is not a valid config. It is left
+                as it is, because its references could not be kept.
         """
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        data = config.model_dump(mode="json")
+        if self.config_path.exists():
+            loaded = self.load_config().model_dump(mode="json")
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            data = _restore_env_refs(data, loaded, raw)
 
         if backup and self.config_path.exists():
             shutil.copy2(self.config_path, self.config_path.with_suffix(".json.bak"))
 
-        content = json.dumps(
-            config.model_dump(mode="json"), indent=2, ensure_ascii=False
-        )
-        _atomic_write_text(self.config_path, f"{content}\n")
+        content = json.dumps(data, indent=2, ensure_ascii=False)
+        atomic_write_text(self.config_path, f"{content}\n")
 
         return self.config_path
 
@@ -125,7 +161,7 @@ class StorageManager:
         filename = f"horizon-{date}-{language}.md"
         filepath = safe_output_path(self.summaries_dir, filename)
 
-        _atomic_write_text(filepath, markdown)
+        atomic_write_text(filepath, markdown)
 
         return filepath
 
@@ -161,4 +197,4 @@ class StorageManager:
     def _save_subscribers(self, subscribers: list):
         """Helper to save subscribers list."""
         subscribers_path = self.data_dir / "subscribers.json"
-        _atomic_write_text(subscribers_path, json.dumps(subscribers, indent=2))
+        atomic_write_text(subscribers_path, json.dumps(subscribers, indent=2))

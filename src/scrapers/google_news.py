@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import io
 import logging
 import math
 from datetime import datetime, timezone
@@ -75,10 +76,7 @@ class GoogleNewsScraper(BaseScraper):
         Returns:
             List[ContentItem]: Fetched content items.
         """
-        if not self.gn_config.enabled:
-            return []
-
-        base_query = (self.gn_config.query or "").strip()
+        base_query = self.gn_config.query.strip()
         if not base_query:
             return []
 
@@ -96,7 +94,7 @@ class GoogleNewsScraper(BaseScraper):
             self.BASE_URL, params=params, follow_redirects=True
         )
         response.raise_for_status()
-        feed = feedparser.parse(response.text)
+        feed = feedparser.parse(io.BytesIO(response.content))
         if feed.bozo and not feed.entries:
             raise ValueError("Invalid Google News RSS feed")
 

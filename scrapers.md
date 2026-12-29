@@ -76,7 +76,7 @@ Uses the [GitHub REST API](https://api.github.com):
 
 Two source types are supported:
 
-- **`user_events`** — tracks push, create, release, public, and watch events for a user
+- **`user_events`** — tracks push, create, release, public, and watch events for a user within the configured collection window (up to the 300 recent events available from GitHub's Events API)
 - **`repo_releases`** — tracks new releases for a specific repository
 
 **Config** (`sources.github`, list of entries):
@@ -139,7 +139,7 @@ source configuration.
 
 **File**: `src/scrapers/reddit.py`
 
-Uses public, no-key Reddit endpoints. Subreddit listings and comments prefer `old.reddit.com` HTML because Reddit's unauthenticated JSON and RSS endpoints can intermittently block or fail:
+Anonymous access is best-effort. Subreddit listings try HTML, then JSON, then RSS if JSON is blocked. User listings try JSON, then HTML if blocked. A redirect to `/login` is not an empty listing, even if the login page returns HTTP 200. If the last fallback fails, the error includes the earlier attempts. Posts filtered out by age or score still count as a successful empty result.
 
 - `GET https://old.reddit.com/r/{subreddit}/{sort}/` — subreddit posts
 - `GET https://old.reddit.com/r/{subreddit}/comments/{post_id}/` — post comments
@@ -182,7 +182,7 @@ Subreddits and users are fetched sequentially. Comments are sorted by score, lim
 - `min_score` — minimum post score (subreddits only)
 - `category` — optional tag for balanced digest grouping; set per subreddit or per user entry
 
-**Rate limiting**: Detects HTTP 429 responses on JSON and RSS requests, reads the `Retry-After` header, waits, and retries once. Uses browser-like request headers for no-key public access.
+**Rate limiting**: Reddit JSON and RSS requests, Telegram channel requests, and GDELT requests retry once on HTTP 429. Horizon honors `Retry-After` up to 60 seconds per request (default: 5 seconds). If the server asks for a longer delay, Horizon skips that retry rather than sending it early. Telegram can still try its next endpoint.
 
 **Extracted data**: title, URL, author, score, upvote ratio, comment count, subreddit, flair, self-text in `content`, typed top comments in `comments`, and category.
 
@@ -190,7 +190,7 @@ Subreddits and users are fetched sequentially. Comments are sorted by score, lim
 
 **File**: `src/scrapers/openbb.py`
 
-Uses the [OpenBB Platform](https://www.openbb.co/platform) Python SDK via `obb.news.company()` to fetch company news for one or more ticker watchlists.
+Uses the [OpenBB Platform](https://www.openbb.co/platform) Python SDK to fetch company news and optional filings for one or more ticker watchlists.
 
 The scraper imports `openbb` lazily. If the optional dependency is not installed, it reports a source failure. Other healthy sources can still produce a digest; the CLI fails when every attempted source fails.
 
@@ -199,6 +199,8 @@ The scraper imports `openbb` lazily. If the optional dependency is not installed
 ```json
 {
   "enabled": true,
+  "fetch_filings": false,
+  "filings_provider": "sec",
   "watchlists": [
     {
       "name": "megacaps",
@@ -215,13 +217,17 @@ The scraper imports `openbb` lazily. If the optional dependency is not installed
 - `watchlists` — each enabled watchlist triggers one `news.company()` call per run
 - `provider` — OpenBB provider name for that watchlist
 - `symbols` — tickers fetched together for the same provider
-- `fetch_limit` — maximum rows requested from the provider
+- `fetch_limit` — maximum news rows per watchlist and filing rows per symbol
+- `fetch_filings` — when enabled, also call `obb.equity.fundamental.filings()` once per distinct symbol in each enabled watchlist. Off by default.
+- `filings_provider` — provider for filing requests, independent of the news provider. Defaults to `sec`.
 - `category` — optional metadata tag stored on each item
 
 Behavior:
 
 - Wraps the synchronous OpenBB SDK in `asyncio.to_thread` so the event loop stays responsive
-- Deduplicates duplicate news across watchlists by article URL
+- Deduplicates news and filings by URL within each processing profile
+- Includes date-only filings when their UTC day overlaps the collection window. They can recur in adjacent runs with the same ID. Exact timestamps use the normal cutoff.
+- Includes the document description, reporting period end and item numbers when available, without downloading the full filing. A failed filing request leaves news and other symbols available.
 - Skips malformed rows, rows without URL/title/date, and items older than the current time window
 - Keeps fetching other watchlists if one provider call fails
 
@@ -233,7 +239,12 @@ Behavior:
 
 **File**: `src/scrapers/twitter.py`
 
-Uses the [Apify](https://apify.com) platform to bypass Twitter's anti-scraping measures. The actor `altimis~scweet` is called via the Apify REST API.
+Both modes fetch user timelines. Only Apify supports keyword searches and fetching reply text.
+
+- **Apify** (default): set `APIFY_TOKEN` in your `.env`. Get a token at [console.apify.com](https://console.apify.com/account/integrations).
+- **Playwright**: requires a logged-in X account, but no Apify account or fees. See the [Twitter / X Cookie Guide](twitter-cookies.md).
+
+In Apify mode, Horizon calls the `altimis~scweet` actor via the Apify REST API.
 
 Flow:
 1. POST to `/v2/acts/{actor_id}/runs` to trigger a run
@@ -271,7 +282,118 @@ When users are configured, a single profile run fetches their timelines together
 - `reply_min_likes` — minimum likes required for a reply to be included
 - `actor_id` — Apify actor ID (default: `altimis~scweet`)
 - `apify_token_env` — environment variable name containing the Apify API token
-
-**Authentication**: Set `APIFY_TOKEN` in your `.env`. Get a token at [console.apify.com](https://console.apify.com/account/integrations).
+- `mode` — `"apify"` (default) or `"playwright"`
+- `cookie_dir` — directory holding exported cookie JSON files (Playwright mode; default: `data`)
+- `cookie_file_pattern` — glob matched inside `cookie_dir` for cookie files (default: `x_cookies_*.json`)
 
 **Extracted data**: tweet text in `content`, URL, author, publish time, likes, retweets, replies, views, category, and (optionally) typed reply comments in `comments`.
+
+## Bluesky
+
+**File**: `src/scrapers/bluesky.py`
+
+Uses the unauthenticated ATProto AppView HTTP API:
+
+- `GET {api_base}/xrpc/app.bsky.feed.getAuthorFeed` — public posts for a handle (`actor`, `limit`, `filter`). Default `api_base` is `https://public.api.bsky.app`.
+- `GET https://api.bsky.app/xrpc/app.bsky.feed.searchPosts` — public keyword search (`q`, `limit`, `sort`, optional `lang` and `since`) when `api_base` is the default. `public.api.bsky.app` rejects unauthenticated `searchPosts` (HTTP 403), so search is sent to `https://api.bsky.app` unless a custom `api_base` is configured, in which case that origin is used for both methods.
+
+Author feeds use `filter=posts_no_replies` when `exclude_replies` is true, otherwise `posts_with_replies`. Reposts in an author feed are dropped when `exclude_reposts` is true; otherwise the repost time is used for the collection window. Keyword searches pass `since` as an ATProto timestamp so the AppView can bound the result set; items are still filtered to the collection window locally.
+
+For reposts, `published_at` uses the repost's `indexedAt` when available, otherwise the original post's timestamp. Metadata records `original_published_at` and `reposted_at` separately as UTC ISO 8601 strings, omitting unavailable timestamps.
+
+Users and keyword queries are fetched independently, so one failing handle or query does not fail the rest of the Bluesky source. Within each profile route, duplicate AT URIs keep the first configured match (users before keywords), regardless of response order. HTTP 429 responses wait for `Retry-After` (delta-seconds or HTTP-date) up to 60 seconds and retry once. If the server asks for a longer delay, Horizon skips that retry rather than sending it early.
+
+**Config** (`sources.bluesky`):
+
+```json
+{
+  "enabled": true,
+  "api_base": "https://public.api.bsky.app",
+  "users": [
+    {
+      "handle": "bsky.app",
+      "fetch_limit": 30,
+      "min_likes": 0,
+      "exclude_replies": true,
+      "exclude_reposts": true
+    }
+  ],
+  "keywords": [
+    {
+      "query": "open source LLM",
+      "fetch_limit": 30,
+      "min_likes": 0,
+      "lang": "en",
+      "sort": "latest"
+    }
+  ]
+}
+```
+
+- `enabled` — Bluesky is off until this is `true` (default: `false`)
+- `api_base` — AppView origin for author feeds (default: `https://public.api.bsky.app`). Keyword search uses `https://api.bsky.app` at that default because `public.api.bsky.app` rejects unauthenticated `searchPosts`; a custom origin is used for both feeds and searches.
+- `users[].handle` — account handle; a leading `@` is stripped
+- `keywords[].query` — search text
+- `fetch_limit` — posts requested per user or query (default: `30`, AppView cap `100`)
+- `min_likes` — minimum like count
+- `exclude_replies` / `exclude_reposts` — author-feed filters (defaults: `true`)
+- `lang` / `sort` — keyword-search language and `"latest"` / `"top"` ordering
+
+**Extracted data**: canonical `https://bsky.app/profile/{handle}/post/{rkey}` URL, a concise title from the first line or sentence (or an external embed title), post text plus external embed title/description/URI and quoted post text in `content`, and metadata for `handle`, `display_name`, `likes`, `reposts`, `replies`, `external_url`, and `query` when the item came from keyword search.
+
+## Mastodon
+
+**File**: `src/scrapers/mastodon.py`
+
+Uses the unauthenticated Mastodon REST API:
+
+- `GET https://{instance}/api/v1/accounts/lookup?acct={username}` — resolve a public account
+- `GET https://{instance}/api/v1/accounts/{id}/statuses` — that account's statuses (`limit`, `exclude_replies`, `exclude_reblogs`)
+- `GET https://{instance}/api/v1/timelines/tag/{tag}` — a hashtag timeline (`limit`, and `local` when enabled)
+
+HTML `content` is converted to plain text. A boost uses the reblogged status for text, URL, id, account, language, and engagement counts; the boost's `created_at` is used for the collection window. A `spoiler_text` content warning is prepended when present; link preview `card` title/description/url and `poll` option titles are appended. Canonical URL is `status.url`, falling back to `status.uri`.
+
+For boosts, `published_at` is the boost time. As on Bluesky, metadata records `reposted_at` and, when available, `original_published_at` as UTC ISO 8601 strings.
+
+Accounts and hashtags are fetched independently, so one failing target does not fail the rest of the Mastodon source. Within each profile route, duplicate status IDs keep the first configured match (accounts before hashtags), regardless of response order. HTTP 429 responses wait for `Retry-After` (delta-seconds or HTTP-date) up to 60 seconds and retry once. If the server asks for a longer delay, Horizon skips that retry rather than sending it early.
+
+**Config** (`sources.mastodon`):
+
+```json
+{
+  "enabled": true,
+  "default_instance": "mastodon.social",
+  "accounts": [
+    {
+      "acct": "@Gargron@mastodon.social",
+      "fetch_limit": 40,
+      "min_favourites": 0,
+      "exclude_replies": true,
+      "exclude_reblogs": true
+    }
+  ],
+  "hashtags": [
+    {
+      "tag": "opensource",
+      "local": false,
+      "fetch_limit": 40,
+      "min_favourites": 0,
+      "exclude_replies": true,
+      "language": "en"
+    }
+  ]
+}
+```
+
+- `enabled` — Mastodon is off until this is `true` (default: `false`)
+- `default_instance` — hostname used when an account or hashtag omits `instance` (default: `mastodon.social`)
+- `accounts[].acct` — account address; a leading `@` is stripped. `user@instance` selects that instance. If `instance` names another server, the account is read through that server
+- `hashtags[].tag` — hashtag name; a leading `#` is stripped
+- `instance` — optional hostname (scheme and trailing slashes are stripped)
+- `local` — hashtag-only; limit results to the selected instance
+- `fetch_limit` — statuses requested per account or hashtag (default: `40`, API cap `40`)
+- `min_favourites` — minimum favourite count
+- `exclude_replies` / `exclude_reblogs` — skip replies and, on account feeds, boosts (defaults: `true`)
+- `language` — optional case-insensitive `status.language` filter
+
+**Extracted data**: canonical status URL, a concise title from the first line or sentence (or a content warning, link card, or poll option), plain-text content plus card and poll text, and metadata for `instance`, `acct`, `display_name`, `favourites`, `reblogs`, `replies`, `language`, `card_url`, `hashtag` when the item came from a hashtag fetch, and `category`. `instance` identifies the server queried; `acct` retains the home domain of remote authors, e.g. `bob@fosstodon.org`.
